@@ -11,28 +11,37 @@ import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
 import { Textarea } from "./components/ui/textarea";
 import { Label } from "./components/ui/label";
-import { Toaster } from "./components/ui/sonner"; 
+import { Toaster } from "./components/ui/sonner";
 import { toast } from "sonner";
 import { Loader2, Settings, User, Wand2 } from "lucide-react";
 
 export default function App() {
   const [apiKey, setApiKey] = useState("");
   const [resume, setResume] = useState("");
+  const [personalInfo, setPersonalInfo] = useState({
+    fullName: "",
+    email: "",
+    phone: "",
+    linkedin: "",
+    github: "",
+    portfolio: "",
+  });
   const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
     chrome.storage.local.get(
-      ["apiKey", "resume"],
-      (result: { apiKey?: string; resume?: string }) => {
+      ["apiKey", "resume", "personalInfo"],
+      (result: { apiKey?: string; resume?: string; personalInfo?: any }) => {
         if (result.apiKey) setApiKey(result.apiKey);
         if (result.resume) setResume(result.resume);
+        if (result.personalInfo) setPersonalInfo(result.personalInfo);
       },
     );
   }, []);
 
   const saveSettings = () => {
-    chrome.storage.local.set({ apiKey, resume }, () => {
-      toast.success("Settings saved successfully!");
+    chrome.storage.local.set({ apiKey, resume, personalInfo }, () => {
+      toast.success("Profile and settings saved!");
     });
   };
 
@@ -54,40 +63,53 @@ export default function App() {
       });
       if (!tab?.id) throw new Error("No active tab found");
 
-      // Scan fields
+      // 1. Scan fields AND Job Description
       chrome.tabs.sendMessage(
         tab.id,
         { action: "SCAN_FOR_FIELDS" },
-        async (response: { fields: any[] }) => {
-          if (!response?.fields) {
+        async (scanResponse: { fields: any[]; jobDescription: string }) => {
+          if (!scanResponse?.fields || scanResponse.fields.length === 0) {
             toast.error("No form fields detected on this page.");
             setIsLoading(false);
             return;
           }
 
-          const fields = response.fields;
-          toast.info(`Detected ${fields.length} fields. Starting AI fill...`);
+          const { fields, jobDescription } = scanResponse;
+          toast.info(`Scanning job... Found ${fields.length} fields.`);
 
-          for (const field of fields) {
-            try {
-              const fillResponse = await chrome.runtime.sendMessage({
-                action: "FILL_FIELD",
-                payload: { fieldInfo: field, resume, apiKey },
-              });
+          // 2. Batch fill with AI
+          try {
+            const fillResponse = await chrome.runtime.sendMessage({
+              action: "FILL_FORM",
+              payload: { fields, resume, jobDescription, personalInfo, apiKey },
+            });
 
-              if (fillResponse?.success && tab.id !== undefined) {
-                chrome.tabs.sendMessage(tab.id, {
-                  action: "SET_FIELD_VALUE",
-                  payload: { fieldId: field.id, value: fillResponse.value },
-                });
+            if (fillResponse?.success && fillResponse.answers) {
+              const answers = fillResponse.answers;
+              let filledCount = 0;
+
+              for (const [fieldId, value] of Object.entries(answers)) {
+                if (value && tab.id !== undefined) {
+                  chrome.tabs.sendMessage(tab.id, {
+                    action: "SET_FIELD_VALUE",
+                    payload: { fieldId, value },
+                  });
+                  filledCount++;
+                }
               }
-            } catch (err) {
-              console.error(`Error filling field ${field.label}:`, err);
-            }
-          }
 
-          toast.success("Autofill completed!");
-          setIsLoading(false);
+              toast.success(`Done! Filled ${filledCount} fields.`);
+            } else {
+              throw new Error(
+                fillResponse?.error || "AI failed to generate answers.",
+              );
+            }
+          } catch (err: any) {
+            console.error("Error during batch fill:", err);
+            toast.error("AI Error: " + err.message);
+          } finally {
+            setIsLoading(false);
+          }
         },
       );
     } catch (error: any) {
@@ -151,28 +173,116 @@ export default function App() {
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-sm font-medium">
                 <User className="w-4 h-4" />
-                Resume Content
+                User Profile
               </CardTitle>
               <CardDescription>
-                Paste your full resume or key information here. This will be
-                used to answer form questions.
+                Your detailed info to help Gemini fill applications.
               </CardDescription>
             </CardHeader>
-            <CardContent className="space-y-4">
-              <Textarea
-                placeholder="Paste your CV here..."
-                className="min-h-[200px] resize-none"
-                value={resume}
-                onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
-                  setResume(e.target.value)
-                }
-              />
+            <CardContent className="space-y-4 max-h-[400px] overflow-y-auto pr-2 custom-scrollbar">
+              <div className="grid gap-3">
+                <div className="grid gap-1">
+                  <Label htmlFor="fullName" className="text-xs">
+                    Full Name
+                  </Label>
+                  <Input
+                    id="fullName"
+                    placeholder="John Doe"
+                    value={personalInfo.fullName}
+                    onChange={(e) =>
+                      setPersonalInfo({
+                        ...personalInfo,
+                        fullName: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="grid gap-1">
+                    <Label htmlFor="email" className="text-xs">
+                      Email
+                    </Label>
+                    <Input
+                      id="email"
+                      placeholder="john@example.com"
+                      value={personalInfo.email}
+                      onChange={(e) =>
+                        setPersonalInfo({
+                          ...personalInfo,
+                          email: e.target.value,
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label htmlFor="phone" className="text-xs">
+                      Phone
+                    </Label>
+                    <Input
+                      id="phone"
+                      placeholder="+1 234..."
+                      value={personalInfo.phone}
+                      onChange={(e) =>
+                        setPersonalInfo({
+                          ...personalInfo,
+                          phone: e.target.value,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="grid gap-1">
+                  <Label htmlFor="linkedin" className="text-xs">
+                    LinkedIn URL
+                  </Label>
+                  <Input
+                    id="linkedin"
+                    placeholder="linkedin.com/in/..."
+                    value={personalInfo.linkedin}
+                    onChange={(e) =>
+                      setPersonalInfo({
+                        ...personalInfo,
+                        linkedin: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="grid gap-1">
+                  <Label htmlFor="github" className="text-xs">
+                    GitHub/Portfolio
+                  </Label>
+                  <Input
+                    id="github"
+                    placeholder="github.com/..."
+                    value={personalInfo.github}
+                    onChange={(e) =>
+                      setPersonalInfo({
+                        ...personalInfo,
+                        github: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="grid gap-1">
+                  <Label htmlFor="cv" className="text-xs font-semibold">
+                    Full Resume / CV Text
+                  </Label>
+                  <Textarea
+                    id="cv"
+                    placeholder="Paste your full CV here..."
+                    className="min-h-[150px] resize-none text-xs"
+                    value={resume}
+                    onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
+                      setResume(e.target.value)
+                    }
+                  />
+                </div>
+              </div>
               <Button
                 onClick={saveSettings}
-                variant="outline"
-                className="w-full"
+                className="w-full sticky bottom-0 shadow-lg"
               >
-                Save Profile
+                Save All Profile Data
               </Button>
             </CardContent>
           </Card>
