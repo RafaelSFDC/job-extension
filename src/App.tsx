@@ -25,6 +25,18 @@ export default function App() {
     linkedin: "",
     github: "",
     portfolio: "",
+    city: "",
+    state: "",
+    country: "",
+    zipCode: "",
+    currentRole: "",
+    currentCompany: "",
+    yearsOfExperience: "",
+    salaryExpectation: "",
+    noticePeriod: "",
+    highestDegree: "",
+    university: "",
+    englishLevel: "",
   });
   const [isLoading, setIsLoading] = useState(false);
 
@@ -262,6 +274,186 @@ export default function App() {
                       })
                     }
                   />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="grid gap-1">
+                    <Label htmlFor="city" className="text-xs">
+                      City
+                    </Label>
+                    <Input
+                      id="city"
+                      placeholder="São Paulo"
+                      value={personalInfo.city}
+                      onChange={(e) =>
+                        setPersonalInfo({
+                          ...personalInfo,
+                          city: e.target.value,
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label htmlFor="state" className="text-xs">
+                      State/Province
+                    </Label>
+                    <Input
+                      id="state"
+                      placeholder="SP"
+                      value={personalInfo.state}
+                      onChange={(e) =>
+                        setPersonalInfo({
+                          ...personalInfo,
+                          state: e.target.value,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="grid gap-1">
+                    <Label htmlFor="country" className="text-xs">
+                      Country
+                    </Label>
+                    <Input
+                      id="country"
+                      placeholder="Brazil"
+                      value={personalInfo.country}
+                      onChange={(e) =>
+                        setPersonalInfo({
+                          ...personalInfo,
+                          country: e.target.value,
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label htmlFor="zipCode" className="text-xs">
+                      Zip Code
+                    </Label>
+                    <Input
+                      id="zipCode"
+                      placeholder="00000-000"
+                      value={personalInfo.zipCode}
+                      onChange={(e) =>
+                        setPersonalInfo({
+                          ...personalInfo,
+                          zipCode: e.target.value,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="border-t pt-2 mt-2">
+                  <h3 className="text-xs font-bold mb-2">Professional Info</h3>
+                  <div className="grid gap-3">
+                    <div className="grid gap-1">
+                      <Label htmlFor="currentRole" className="text-xs">
+                        Current Role
+                      </Label>
+                      <Input
+                        id="currentRole"
+                        placeholder="Software Engineer"
+                        value={personalInfo.currentRole}
+                        onChange={(e) =>
+                          setPersonalInfo({
+                            ...personalInfo,
+                            currentRole: e.target.value,
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="grid gap-1">
+                        <Label htmlFor="yearsOfExperience" className="text-xs">
+                          Years of Exp.
+                        </Label>
+                        <Input
+                          id="yearsOfExperience"
+                          placeholder="5"
+                          value={personalInfo.yearsOfExperience}
+                          onChange={(e) =>
+                            setPersonalInfo({
+                              ...personalInfo,
+                              yearsOfExperience: e.target.value,
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label htmlFor="noticePeriod" className="text-xs">
+                          Notice Period
+                        </Label>
+                        <Input
+                          id="noticePeriod"
+                          placeholder="30 days"
+                          value={personalInfo.noticePeriod}
+                          onChange={(e) =>
+                            setPersonalInfo({
+                              ...personalInfo,
+                              noticePeriod: e.target.value,
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                    <div className="grid gap-1">
+                      <Label htmlFor="salaryExpectation" className="text-xs">
+                        Salary Expectation
+                      </Label>
+                      <Input
+                        id="salaryExpectation"
+                        placeholder="$5000/month or R$ 10.000"
+                        value={personalInfo.salaryExpectation}
+                        onChange={(e) =>
+                          setPersonalInfo({
+                            ...personalInfo,
+                            salaryExpectation: e.target.value,
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div className="border-t pt-2 mt-2">
+                  <h3 className="text-xs font-bold mb-2">
+                    Education & Languages
+                  </h3>
+                  <div className="grid gap-3">
+                    <div className="grid gap-2">
+                      <div className="grid gap-1">
+                        <Label htmlFor="highestDegree" className="text-xs">
+                          Highest Degree
+                        </Label>
+                        <Input
+                          id="highestDegree"
+                          placeholder="Bachelor's in CS"
+                          value={personalInfo.highestDegree}
+                          onChange={(e) =>
+                            setPersonalInfo({
+                              ...personalInfo,
+                              highestDegree: e.target.value,
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label htmlFor="englishLevel" className="text-xs">
+                          English Level
+                        </Label>
+                        <Input
+                          id="englishLevel"
+                          placeholder="Advanced / Fluent"
+                          value={personalInfo.englishLevel}
+                          onChange={(e) =>
+                            setPersonalInfo({
+                              ...personalInfo,
+                              englishLevel: e.target.value,
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                  </div>
                 </div>
                 <div className="grid gap-1">
                   <Label htmlFor="cv" className="text-xs font-semibold">

@@ -35,8 +35,17 @@ async function handleFillForm(payload: {
       Full Name: ${personalInfo?.fullName || "N/A"}
       Email: ${personalInfo?.email || "N/A"}
       Phone: ${personalInfo?.phone || "N/A"}
+      Location: ${personalInfo?.city || "N/A"}, ${personalInfo?.state || "N/A"}, ${personalInfo?.country || "N/A"} (${personalInfo?.zipCode || "N/A"})
       LinkedIn: ${personalInfo?.linkedin || "N/A"}
       GitHub/Portfolio: ${personalInfo?.github || "N/A"}
+
+      Professional Context:
+      Current Role: ${personalInfo?.currentRole || "N/A"}
+      Years of Experience: ${personalInfo?.yearsOfExperience || "N/A"}
+      Salary Expectation: ${personalInfo?.salaryExpectation || "N/A"}
+      Notice Period: ${personalInfo?.noticePeriod || "N/A"}
+      Highest Degree: ${personalInfo?.highestDegree || "N/A"}
+      English Level: ${personalInfo?.englishLevel || "N/A"}
 
       User Resume:
       ${resume}
