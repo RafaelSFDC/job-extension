@@ -20,7 +20,6 @@ chrome.runtime.onMessage.addListener(
 );
 
 function extractJobDescription() {
-  // Common selectors for job descriptions on LinkedIn, Greenhouse, Lever, etc.
   const selectors = [
     "#job-description",
     ".job-description",
@@ -34,11 +33,10 @@ function extractJobDescription() {
   for (const selector of selectors) {
     const el = document.querySelector(selector);
     if (el && el.textContent && el.textContent.length > 200) {
-      return el.textContent.trim().substring(0, 15000); // Limit to 15k chars
+      return el.textContent.trim().substring(0, 15000);
     }
   }
 
-  // Fallback: get the largest text block
   const bodyText = document.body.innerText;
   return bodyText.substring(0, 10000);
 }
@@ -50,7 +48,6 @@ function scanFields() {
 
   return inputElements
     .filter((el) => {
-      // Filter out hidden or non-interactive fields
       const style = window.getComputedStyle(el);
       return (
         style.display !== "none" &&
@@ -63,19 +60,28 @@ function scanFields() {
     .map((el) => {
       let label = "";
 
-      // 1. Check for associated label element
+      // 1. Associated label
       if (el.id) {
         const labelEl = document.querySelector(`label[for="${el.id}"]`);
-        label = labelEl ? labelEl.textContent?.trim() || "" : "";
+        if (labelEl) label = labelEl.textContent?.trim() || "";
       }
 
-      // 2. Check for parent label
+      // 2. Parent label
       if (!label) {
         const parentLabel = el.closest("label");
-        label = parentLabel ? parentLabel.textContent?.trim() || "" : "";
+        if (parentLabel) label = parentLabel.textContent?.trim() || "";
       }
 
-      // 3. Check for aria-label or placeholder
+      // 3. Aria-labelledby
+      if (!label && el.getAttribute("aria-labelledby")) {
+        const labeledBy = el.getAttribute("aria-labelledby");
+        if (labeledBy) {
+          const labelEl = document.getElementById(labeledBy);
+          if (labelEl) label = labelEl.textContent?.trim() || "";
+        }
+      }
+
+      // 4. Aria-label / Placeholder / Name
       if (!label) {
         label =
           el.getAttribute("aria-label") ||
@@ -84,13 +90,19 @@ function scanFields() {
           "";
       }
 
-      // 4. Check for surrounding text (common in custom forms)
+      // 5. Container Text (Heuristic)
       if (!label && el.parentElement) {
-        label = el.parentElement.innerText.split("\n")[0].trim();
+        const container = el.closest("div, section");
+        if (container) {
+          label = (container as HTMLElement).innerText.split("\n")[0].trim();
+        }
       }
 
       return {
-        id: el.id || el.name || Math.random().toString(36).substr(2, 9),
+        id:
+          el.id ||
+          el.name ||
+          `field-${Math.random().toString(36).substr(2, 9)}`,
         tagName: el.tagName,
         type: el.type,
         name: el.name,
@@ -101,13 +113,53 @@ function scanFields() {
     });
 }
 
+/**
+ * Sets the value of a field, attempting to bypass React/Vue/Angular state traps
+ * by using the native prototype setters and firing appropriate events.
+ */
 function setFieldValue(fieldId: string, value: string) {
   const el: any =
     document.getElementById(fieldId) ||
     document.querySelector(`[name="${fieldId}"]`);
+
   if (!el) return false;
 
-  el.value = value;
+  // Handle Checkboxes/Radios
+  if (el.type === "checkbox" || el.type === "radio") {
+    const shouldBeChecked =
+      value === "true" || value === "yes" || value === "Sim";
+    if (el.checked !== shouldBeChecked) {
+      el.click(); // Better for triggering framework listeners
+      el.checked = shouldBeChecked;
+    }
+  } else {
+    // Handle Text/Select/Textarea
+    // Attempt to bypass React/Vue value setters which often block simple el.value = x
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    const nativeTextAreaValueSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      "value",
+    )?.set;
+    const nativeSelectValueSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )?.set;
+
+    let setter = nativeInputValueSetter;
+    if (el.tagName === "TEXTAREA") setter = nativeTextAreaValueSetter;
+    if (el.tagName === "SELECT") setter = nativeSelectValueSetter;
+
+    if (setter && setter.call) {
+      setter.call(el, value);
+    } else {
+      el.value = value;
+    }
+  }
+
+  // Dispatch events to notify the page's framework
   el.dispatchEvent(new Event("input", { bubbles: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
 

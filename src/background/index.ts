@@ -24,8 +24,8 @@ async function handleFillForm(payload: {
 
   try {
     const genAI = new GoogleGenerativeAI(apiKey);
-    // User specifically asked for 3.0, but using 2.0 Flash as the most advanced available Flash model.
-    const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
+    // Using gemini-1.5-flash as it is highly reliable for JSON extraction
+    const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
 
     const prompt = `
       You are an expert Job Application Assistant. 
@@ -65,67 +65,38 @@ async function handleFillForm(payload: {
         2,
       )}
 
-      Instructions:
+      CRITICAL INSTRUCTIONS:
       1. Analyze the job description to understand company context.
-      2. Use Personal Data for contact/identity fields.
-      3. Use the Resume for experience, skills, and summary fields.
-      4. For subjective questions (e.g., "Why do you want to work here?"), use both resume and job description to craft a compelling, concise response.
-      5. Return ONLY a JSON object mapping the field ID to its value.
-      6. If a value is unknown, return an empty string for that field.
+      2. For contact/identity, use Personal Data.
+      3. For skills/experience, use the Resume.
+      4. For subjective questions (e.g., "Why work here?"), craft a concise (max 3 sentences), compelling response using resume + job info.
+      5. FOR CHECKBOXES or RADIOS: If the field is a checkbox/radio, return "true" if the conditions are met (e.g., "Are you authorized to work?" -> true), otherwise "false".
+      6. For SELECT fields: Return the exact value or the most appropriate option string.
+      7. RETURN ONLY A PURE JSON OBJECT. No markdown, no conversational text.
+      8. If a value is unknown, return an empty string "".
 
-      Response (JSON only):
+      Mapping Output (JSON):
     `;
 
     const result = await model.generateContent(prompt);
     const response = await result.response;
-    let text = response.text().trim();
+    const text = response.text().trim();
 
-    // Remove markdown code blocks if present
-    text = text.replace(/```json\n?|\n?```/g, "");
+    // Enhanced Robust Parsing: Extract first valid JSON object found in text
+    const jsonMatch = text.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      throw new Error("AI response did not contain a valid JSON object.");
+    }
 
     try {
-      const parsedAnswers = JSON.parse(text);
+      const parsedAnswers = JSON.parse(jsonMatch[0]);
       return { success: true, answers: parsedAnswers };
     } catch (parseError) {
-      console.error("Failed to parse AI response:", text);
-      return { success: false, error: "AI returned invalid JSON" };
+      console.error("Failed to parse extracted JSON:", jsonMatch[0]);
+      return { success: false, error: "AI returned invalid JSON structure" };
     }
   } catch (error: any) {
     console.error("Gemini API Error:", error);
-    // Fallback to 1.5-flash if 2.0 is not available/authorized
-    if (error.message.includes("404") || error.message.includes("not found")) {
-      return handleFillForm15(payload);
-    }
     return { success: false, error: error.message };
-  }
-}
-
-async function handleFillForm15(payload: {
-  fields: any[];
-  resume: string;
-  jobDescription: string;
-  apiKey: string;
-}) {
-  const { fields, resume, jobDescription, apiKey } = payload;
-  const genAI = new GoogleGenerativeAI(apiKey);
-  const model = genAI.getGenerativeModel({ model: "gemini-3.0-flash-preview" });
-
-  const prompt = `
-      Provide JSON values for these fields: ${JSON.stringify(fields)} 
-      Resume: ${resume.substring(0, 2000)}
-      Job Description: ${jobDescription.substring(0, 2000)}
-      
-      Return ONLY a JSON object mapping the field ID to its value.
-    `;
-
-  try {
-    const result = await model.generateContent(prompt);
-    const text = (await result.response)
-      .text()
-      .trim()
-      .replace(/```json\n?|\n?```/g, "");
-    return { success: true, answers: JSON.parse(text) };
-  } catch (e) {
-    return { success: false, error: "Both models failed." };
   }
 }
