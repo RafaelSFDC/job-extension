@@ -19,13 +19,24 @@ async function handleFillForm(payload: {
   jobDescription: string;
   personalInfo: any;
   apiKey: string;
+  customPrompt?: string;
+  model?: string;
 }) {
-  const { fields, resume, jobDescription, personalInfo, apiKey } = payload;
+  const {
+    fields,
+    resume,
+    jobDescription,
+    personalInfo,
+    apiKey,
+    customPrompt,
+    model: requestedModel,
+  } = payload;
 
   try {
     const genAI = new GoogleGenerativeAI(apiKey);
-    // Using gemini-1.5-flash as it is highly reliable for JSON extraction
-    const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+    const model = genAI.getGenerativeModel({
+      model: requestedModel || "gemini-1.5-flash",
+    });
 
     const prompt = `
       You are an expert Job Application Assistant. 
@@ -69,11 +80,13 @@ async function handleFillForm(payload: {
       1. Analyze the job description to understand company context.
       2. For contact/identity, use Personal Data.
       3. For skills/experience, use the Resume.
-      4. For subjective questions (e.g., "Why work here?"), craft a concise (max 3 sentences), compelling response using resume + job info.
-      5. FOR CHECKBOXES or RADIOS: If the field is a checkbox/radio, return "true" if the conditions are met (e.g., "Are you authorized to work?" -> true), otherwise "false".
-      6. For SELECT fields: Return the exact value or the most appropriate option string.
-      7. RETURN ONLY A PURE JSON OBJECT. No markdown, no conversational text.
-      8. If a value is unknown, return an empty string "".
+      4. For "Cover Letter" or "Motivation Letter" fields: Write a highly professional, tailored, and engaging cover letter (3-4 paragraphs max) that directly connects the user's resume experience to the core requirements in the job description. Do NOT use generic templates; be specific.
+      5. For subjective questions (e.g., "Why work here?"): Craft a concise, compelling response using resume + job info.
+      6. FOR CHECKBOXES or RADIOS: If the field is a checkbox/radio, return "true" if the conditions are met (e.g., "Are you authorized to work?" -> true), otherwise "false".
+      7. For SELECT fields: Return the exact value or the most appropriate option string.
+      8. RETURN ONLY A PURE JSON OBJECT. No markdown, no conversational text.
+      9. If a value is unknown, return an empty string "".
+      ${customPrompt ? `\n      User's Custom Instructions (HIGHEST PRIORITY):\n      ${customPrompt}\n` : ""}
 
       Mapping Output (JSON):
     `;

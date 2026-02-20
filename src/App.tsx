@@ -32,8 +32,12 @@ import {
   MapPin,
 } from "lucide-react";
 
+import { ModeToggle } from "./components/mode-toggle";
+
 const profileSchema = z.object({
   apiKey: z.string().optional(),
+  model: z.string().default("gemini-1.5-flash"),
+  customPrompt: z.string().optional(),
   resume: z.string().min(1, "Resume is required for autofill"),
   personalInfo: z.object({
     fullName: z.string().default(""),
@@ -66,6 +70,8 @@ export default function App() {
     resolver: zodResolver(profileSchema),
     defaultValues: {
       apiKey: "",
+      model: "gemini-1.5-flash",
+      customPrompt: "",
       resume: "",
       personalInfo: {
         fullName: "",
@@ -90,20 +96,31 @@ export default function App() {
   });
 
   useEffect(() => {
-    chrome.storage.local.get(["apiKey", "resume", "personalInfo"], (result) => {
-      if (Object.keys(result).length > 0) {
-        form.reset({
-          apiKey: typeof result.apiKey === "string" ? result.apiKey : "",
-          resume: typeof result.resume === "string" ? result.resume : "",
-          personalInfo: {
-            ...form.getValues().personalInfo,
-            ...(typeof result.personalInfo === "object"
-              ? result.personalInfo
-              : {}),
-          },
-        });
-      }
-    });
+    chrome.storage.local.get(
+      ["apiKey", "model", "customPrompt", "resume", "personalInfo"],
+      (result) => {
+        if (Object.keys(result).length > 0) {
+          form.reset({
+            apiKey: typeof result.apiKey === "string" ? result.apiKey : "",
+            model:
+              typeof result.model === "string"
+                ? result.model
+                : "gemini-1.5-flash",
+            customPrompt:
+              typeof result.customPrompt === "string"
+                ? result.customPrompt
+                : "",
+            resume: typeof result.resume === "string" ? result.resume : "",
+            personalInfo: {
+              ...form.getValues().personalInfo,
+              ...(typeof result.personalInfo === "object"
+                ? result.personalInfo
+                : {}),
+            },
+          });
+        }
+      },
+    );
   }, [form]);
 
   const onSave = (data: ProfileFormValues) => {
@@ -155,6 +172,8 @@ export default function App() {
                 jobDescription,
                 personalInfo: values.personalInfo,
                 apiKey: values.apiKey,
+                model: values.model,
+                customPrompt: values.customPrompt,
               },
             });
 
@@ -200,6 +219,7 @@ export default function App() {
           <Wand2 className="w-5 h-5 text-primary" />
           AI Job Autofill
         </h1>
+        <ModeToggle />
       </div>
 
       <form onSubmit={form.handleSubmit(onSave)}>
@@ -223,8 +243,22 @@ export default function App() {
                   type="button"
                   onClick={handleAutofill}
                   disabled={isLoading}
-                  className="w-full h-12 text-lg font-semibold"
+                  className="w-full h-12 text-lg font-semibold relative overflow-hidden"
                 >
+                  {isLoading && (
+                    <div
+                      className="absolute left-0 bottom-0 h-1 bg-primary-foreground/30 transition-all duration-500 ease-in-out"
+                      style={{
+                        width: loadingStep.includes("Scanning")
+                          ? "30%"
+                          : loadingStep.includes("Analyzing")
+                            ? "60%"
+                            : loadingStep.includes("Filling")
+                              ? "90%"
+                              : "0%",
+                      }}
+                    />
+                  )}
                   {isLoading ? (
                     <>
                       <Loader2 className="mr-2 h-5 w-5 animate-spin" />
@@ -458,6 +492,35 @@ export default function App() {
                     type="password"
                     placeholder="Enter your API key"
                     {...form.register("apiKey")}
+                  />
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="model-select">AI Model</Label>
+                  <select
+                    id="model-select"
+                    {...form.register("model")}
+                    className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <option value="gemini-1.5-flash">
+                      Gemini 1.5 Flash (Fast)
+                    </option>
+                    <option value="gemini-1.5-pro">
+                      Gemini 1.5 Pro (Smart)
+                    </option>
+                    <option value="gemini-2.0-flash">
+                      Gemini 2.0 Flash (Fastest)
+                    </option>
+                  </select>
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="custom-prompt">
+                    Custom Instructions (Optional)
+                  </Label>
+                  <Textarea
+                    id="custom-prompt"
+                    placeholder="e.g. Always emphasize my React experience."
+                    {...form.register("customPrompt")}
+                    className="min-h-[80px] text-xs resize-none"
                   />
                 </div>
                 <Button type="submit" className="w-full">

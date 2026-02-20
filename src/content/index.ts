@@ -37,8 +37,22 @@ function extractJobDescription() {
     }
   }
 
-  const bodyText = document.body.innerText;
-  return bodyText.substring(0, 10000);
+  // Fallback: clean the body text to reduce tokens
+  const clone = document.body.cloneNode(true) as HTMLElement;
+  const elementsToRemove = clone.querySelectorAll(
+    "script, style, nav, footer, header, aside, svg, img, form, iframe",
+  );
+  elementsToRemove.forEach((el) => el.remove());
+
+  const textMatches = Array.from(clone.querySelectorAll("h1, h2, h3, p, li"))
+    .map((el) => el.textContent?.trim() || "")
+    .filter((text) => text.length > 20);
+
+  if (textMatches.length > 0) {
+    return textMatches.join("\n\n").substring(0, 15000);
+  }
+
+  return document.body.innerText.substring(0, 10000);
 }
 
 function scanFields() {
