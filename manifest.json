@@ -3,10 +3,11 @@
   "name": "AI Job Autofill",
   "version": "1.0.0",
   "description": "Automatically fill job application forms using Gemini 3.0 Flash",
-  "action": {
-    "default_popup": "index.html"
+  "action": {},
+  "permissions": ["storage", "activeTab", "scripting", "sidePanel"],
+  "side_panel": {
+    "default_path": "index.html"
   },
-  "permissions": ["storage", "activeTab", "scripting"],
   "background": {
     "service_worker": "src/background/index.ts",
     "type": "module"
