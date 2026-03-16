@@ -27,6 +27,9 @@ type FieldDescriptor = {
     text: string;
   }>;
   context: string;
+  group: string;
+  componentKind: string;
+  riskLevel: "low" | "medium" | "high";
 };
 
 let widgetState: WidgetState | null = null;
@@ -44,7 +47,13 @@ chrome.runtime.onMessage.addListener(
     if (request.action === "SCAN_FOR_FIELDS") {
       const fields = scanFields();
       const jobDescription = extractJobDescription();
-      sendResponse({ fields, jobDescription });
+      sendResponse({
+        fields,
+        jobDescription,
+        pageTitle: document.title,
+        siteUrl: window.location.href,
+        ats: detectATSProvider(),
+      });
       return true;
     }
 
@@ -506,6 +515,9 @@ function scanFields(): FieldDescriptor[] {
           : undefined;
 
       const context = collectFieldContext(el);
+      const group = collectFieldGroup(el, label);
+      const componentKind = detectComponentKind(el);
+      const riskLevel = inferRiskLevel(label, context, el.type);
 
       if (!el.id && !el.name) {
         el.dataset[WIDGET_DATASET_KEY] = fieldId;
@@ -522,6 +534,9 @@ function scanFields(): FieldDescriptor[] {
         required: el.required || el.getAttribute("aria-required") === "true",
         options,
         context,
+        group,
+        componentKind,
+        riskLevel,
       };
     });
 }
@@ -619,4 +634,67 @@ function collectFieldContext(
     .filter(Boolean);
 
   return Array.from(new Set(contextCandidates)).join(" | ").slice(0, 500);
+}
+
+function collectFieldGroup(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+  label: string,
+) {
+  const group =
+    el.closest("fieldset")?.querySelector("legend")?.textContent ||
+    el.closest("[data-qa], [data-test-id], section")?.getAttribute("aria-label") ||
+    el.closest("section")?.querySelector("h1, h2, h3, h4")?.textContent ||
+    label;
+
+  return group?.replace(/\s+/g, " ").trim().slice(0, 120) || "";
+}
+
+function detectComponentKind(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+) {
+  if (el instanceof HTMLSelectElement) return "native-select";
+  if (el instanceof HTMLTextAreaElement) return "textarea";
+  if (el.getAttribute("role") === "combobox") return "combobox";
+  if (el.type === "checkbox") return "checkbox";
+  if (el.type === "radio") return "radio";
+  if (el.type === "file") return "file";
+  return "text-input";
+}
+
+function inferRiskLevel(label: string, context: string, fieldType: string) {
+  const combined = `${label} ${context} ${fieldType}`.toLowerCase();
+
+  if (
+    /salary|compensation|sponsorship|authorization|visa|cover letter|motivation|privacy|terms|consent/.test(
+      combined,
+    )
+  ) {
+    return "high";
+  }
+
+  if (/location|experience|education|start date|notice/.test(combined)) {
+    return "medium";
+  }
+
+  return "low";
+}
+
+function detectATSProvider() {
+  const host = window.location.hostname.toLowerCase();
+  const bodyHtml = document.body.innerHTML.toLowerCase();
+
+  if (host.includes("greenhouse") || bodyHtml.includes("greenhouse.io")) {
+    return "greenhouse";
+  }
+  if (host.includes("lever.co") || bodyHtml.includes("lever")) {
+    return "lever";
+  }
+  if (host.includes("myworkdayjobs") || bodyHtml.includes("workday")) {
+    return "workday";
+  }
+  if (host.includes("ashby") || bodyHtml.includes("ashbyhq")) {
+    return "ashby";
+  }
+
+  return "generic";
 }

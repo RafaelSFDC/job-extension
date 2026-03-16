@@ -1,0 +1,158 @@
+export type StructuredProfile = {
+  fullName: string;
+  email: string;
+  phone: string;
+  linkedin: string;
+  github: string;
+  portfolio: string;
+  city: string;
+  state: string;
+  country: string;
+  zipCode: string;
+  currentRole: string;
+  yearsOfExperience: string;
+  salaryExpectation: string;
+  noticePeriod: string;
+  highestDegree: string;
+  university: string;
+  englishLevel: string;
+};
+
+export type StructuredProfileKey = keyof StructuredProfile;
+
+export type RawSources = {
+  resume: string;
+  linkedin: string;
+  github: string;
+  portfolio: string;
+  notes: string;
+};
+
+export type CandidateProfile = {
+  rawSources: RawSources;
+  structuredProfile: StructuredProfile;
+  lockedFields: StructuredProfileKey[];
+  generatedAt: string | null;
+  preferManualOverrides: boolean;
+};
+
+export type FillFieldOption = {
+  value: string;
+  text: string;
+};
+
+export type FieldDescriptor = {
+  id: string;
+  tagName: string;
+  type: string;
+  name: string;
+  placeholder: string;
+  label: string;
+  required: boolean;
+  context: string;
+  group: string;
+  componentKind: string;
+  riskLevel: "low" | "medium" | "high";
+  options?: FillFieldOption[];
+};
+
+export type FillSuggestion = {
+  fieldId: string;
+  label: string;
+  value: string;
+  source: "manual" | "profile" | "rules" | "ai";
+  confidence: "high" | "medium" | "low";
+  reason: string;
+  needsReview: boolean;
+  riskLevel: "low" | "medium" | "high";
+};
+
+export type SiteHistoryEntry = {
+  key: string;
+  domain: string;
+  ats: string;
+  lastRunAt: string;
+  totalFieldsDetected: number;
+  totalSuggestions: number;
+  totalApplied: number;
+  failedFieldLabels: string[];
+  manuallyEditedFieldLabels: string[];
+};
+
+export type ExtensionSettings = {
+  apiKey: string;
+  model: string;
+  customPrompt: string;
+};
+
+export type AppStorageState = {
+  version: 1;
+  settings: ExtensionSettings;
+  profile: CandidateProfile;
+  history: SiteHistoryEntry[];
+};
+
+export const DEFAULT_MODEL = "gemini-2.5-flash";
+
+export const PROFILE_KEYS: StructuredProfileKey[] = [
+  "fullName",
+  "email",
+  "phone",
+  "linkedin",
+  "github",
+  "portfolio",
+  "city",
+  "state",
+  "country",
+  "zipCode",
+  "currentRole",
+  "yearsOfExperience",
+  "salaryExpectation",
+  "noticePeriod",
+  "highestDegree",
+  "university",
+  "englishLevel",
+];
+
+export const DEFAULT_STRUCTURED_PROFILE: StructuredProfile = {
+  fullName: "",
+  email: "",
+  phone: "",
+  linkedin: "",
+  github: "",
+  portfolio: "",
+  city: "",
+  state: "",
+  country: "",
+  zipCode: "",
+  currentRole: "",
+  yearsOfExperience: "",
+  salaryExpectation: "",
+  noticePeriod: "",
+  highestDegree: "",
+  university: "",
+  englishLevel: "",
+};
+
+export const DEFAULT_APP_STATE: AppStorageState = {
+  version: 1,
+  settings: {
+    apiKey: "",
+    model: DEFAULT_MODEL,
+    customPrompt: "",
+  },
+  profile: {
+    rawSources: {
+      resume: "",
+      linkedin: "",
+      github: "",
+      portfolio: "",
+      notes: "",
+    },
+    structuredProfile: DEFAULT_STRUCTURED_PROFILE,
+    lockedFields: [],
+    generatedAt: null,
+    preferManualOverrides: true,
+  },
+  history: [],
+};
