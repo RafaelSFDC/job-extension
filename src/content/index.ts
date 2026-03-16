@@ -21,6 +21,12 @@ type FieldDescriptor = {
   name: string;
   placeholder: string;
   label: string;
+  required: boolean;
+  options?: Array<{
+    value: string;
+    text: string;
+  }>;
+  context: string;
 };
 
 let widgetState: WidgetState | null = null;
@@ -489,6 +495,18 @@ function scanFields(): FieldDescriptor[] {
         el.dataset[WIDGET_DATASET_KEY] ||
         `field-${crypto.randomUUID()}`;
 
+      const options =
+        el instanceof HTMLSelectElement
+          ? Array.from(el.options)
+              .map((option) => ({
+                value: option.value,
+                text: option.textContent?.trim() || "",
+              }))
+              .filter((option) => option.value || option.text)
+          : undefined;
+
+      const context = collectFieldContext(el);
+
       if (!el.id && !el.name) {
         el.dataset[WIDGET_DATASET_KEY] = fieldId;
       }
@@ -501,6 +519,9 @@ function scanFields(): FieldDescriptor[] {
         placeholder:
           "placeholder" in el ? (el as HTMLInputElement).placeholder : "",
         label,
+        required: el.required || el.getAttribute("aria-required") === "true",
+        options,
+        context,
       };
     });
 }
@@ -573,4 +594,29 @@ function setFieldValue(fieldId: string, value: string) {
 
 function camelToKebabCase(value: string) {
   return value.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+}
+
+function collectFieldContext(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+) {
+  const contextCandidates = [
+    el.getAttribute("aria-describedby"),
+    el.closest("fieldset")?.textContent,
+    el.closest("form")?.querySelector("h1, h2, h3")?.textContent,
+    el.parentElement?.textContent,
+  ]
+    .flatMap((value) => {
+      if (!value) return [];
+
+      if (value.includes(" ")) {
+        return [value];
+      }
+
+      const describedBy = document.getElementById(value)?.textContent;
+      return describedBy ? [describedBy] : [];
+    })
+    .map((value) => value.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+
+  return Array.from(new Set(contextCandidates)).join(" | ").slice(0, 500);
 }

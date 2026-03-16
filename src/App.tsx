@@ -26,6 +26,7 @@ import { toast } from "sonner";
 import {
   Loader2,
   Minimize2,
+  Sparkles,
   Settings,
   User,
   Wand2,
@@ -38,7 +39,7 @@ import { ModeToggle } from "./components/mode-toggle";
 
 const profileSchema = z.object({
   apiKey: z.string().optional(),
-  model: z.string().default("gemini-1.5-flash"),
+  model: z.string().default("gemini-2.5-flash"),
   customPrompt: z.string().optional(),
   resume: z.string().min(1, "Resume is required for autofill"),
   personalInfo: z.object({
@@ -69,6 +70,12 @@ type FieldDescriptor = {
   label: string;
   type: string;
   placeholder: string;
+  required?: boolean;
+  context?: string;
+  options?: Array<{
+    value: string;
+    text: string;
+  }>;
 };
 
 type ScanFieldsResponse = {
@@ -82,6 +89,12 @@ type FillFormResponse = {
   error?: string;
 };
 
+type GenerateProfileResponse = {
+  success: boolean;
+  profile?: Record<string, string>;
+  error?: string;
+};
+
 const STORAGE_KEYS = [
   "apiKey",
   "model",
@@ -89,7 +102,7 @@ const STORAGE_KEYS = [
   "resume",
   "personalInfo",
 ];
-const DEFAULT_MODEL = "gemini-1.5-flash";
+const DEFAULT_MODEL = "gemini-2.5-flash";
 
 function getActiveTabId() {
   return new Promise<number>((resolve, reject) => {
@@ -139,6 +152,7 @@ function sendRuntimeMessage<TResponse>(message: unknown) {
 export default function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [loadingStep, setLoadingStep] = useState("");
+  const [isGeneratingProfile, setIsGeneratingProfile] = useState(false);
   const isEmbedded = new URLSearchParams(window.location.search).get("embedded") === "1";
 
   const form = useForm<ProfileFormValues>({
@@ -272,6 +286,71 @@ export default function App() {
     }
   };
 
+  const handleGenerateProfile = async () => {
+    const values = form.getValues();
+
+    if (!values.apiKey) {
+      toast.error("Please enter your Gemini API Key in Settings.");
+      return;
+    }
+
+    if (!values.resume.trim()) {
+      toast.error("Please paste your resume before generating the profile.");
+      return;
+    }
+
+    setIsGeneratingProfile(true);
+
+    try {
+      const response = await sendRuntimeMessage<GenerateProfileResponse>({
+        action: "GENERATE_PROFILE",
+        payload: {
+          apiKey: values.apiKey,
+          model: values.model,
+          customPrompt: values.customPrompt,
+          resume: values.resume,
+          links: {
+            linkedin: values.personalInfo.linkedin,
+            github: values.personalInfo.github,
+            portfolio: values.personalInfo.portfolio,
+          },
+          existingProfile: values.personalInfo,
+        },
+      });
+
+      if (!response.success || !response.profile) {
+        throw new Error(response.error || "Failed to generate profile.");
+      }
+
+      form.reset({
+        ...values,
+        personalInfo: {
+          ...values.personalInfo,
+          ...response.profile,
+        },
+      });
+
+      chrome.storage.local.set(
+        {
+          ...values,
+          personalInfo: {
+            ...values.personalInfo,
+            ...response.profile,
+          },
+        },
+        () => {
+          toast.success("Profile generated from resume and links.");
+        },
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error("Profile generation error:", error);
+      toast.error("Error: " + message);
+    } finally {
+      setIsGeneratingProfile(false);
+    }
+  };
+
   const handleMinimize = () => {
     window.parent.postMessage(
       {
@@ -388,6 +467,60 @@ export default function App() {
                 }`}
               >
                 <Accordion type="single" collapsible className="w-full">
+                  <AccordionItem value="sources">
+                    <AccordionTrigger className="text-xs font-semibold hover:no-underline">
+                      <div className="flex items-center gap-2">
+                        <Sparkles className="w-3 h-3" /> Smart Sources
+                      </div>
+                    </AccordionTrigger>
+                    <AccordionContent className="space-y-3 pt-1 px-1">
+                      <p className="text-[11px] leading-5 text-muted-foreground">
+                        Add your links, then let AI extract and organize your profile
+                        automatically from your resume and public presence.
+                      </p>
+                      <div className="grid gap-1">
+                        <Label className="text-[10px]">LinkedIn URL</Label>
+                        <Input
+                          {...form.register("personalInfo.linkedin")}
+                          placeholder="linkedin.com/in/..."
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label className="text-[10px]">GitHub URL</Label>
+                        <Input
+                          {...form.register("personalInfo.github")}
+                          placeholder="github.com/..."
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label className="text-[10px]">Portfolio URL</Label>
+                        <Input
+                          {...form.register("personalInfo.portfolio")}
+                          placeholder="portfolio.dev"
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        className="w-full"
+                        onClick={handleGenerateProfile}
+                        disabled={isGeneratingProfile}
+                      >
+                        {isGeneratingProfile ? (
+                          <>
+                            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                            Generating profile...
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="mr-2 h-4 w-4" />
+                            Generate Profile From Resume
+                          </>
+                        )}
+                      </Button>
+                    </AccordionContent>
+                  </AccordionItem>
+
                   <AccordionItem value="basics">
                     <AccordionTrigger className="text-xs font-semibold hover:no-underline">
                       <div className="flex items-center gap-2">
@@ -428,26 +561,14 @@ export default function App() {
                       </div>
                     </AccordionTrigger>
                     <AccordionContent className="space-y-3 pt-1 px-1">
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">LinkedIn URL</Label>
-                        <Input
-                          {...form.register("personalInfo.linkedin")}
-                          placeholder="linkedin.com/..."
-                        />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">GitHub URL</Label>
-                        <Input
-                          {...form.register("personalInfo.github")}
-                          placeholder="github.com/..."
-                        />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">Portfolio URL</Label>
-                        <Input
-                          {...form.register("personalInfo.portfolio")}
-                          placeholder="portfolio.dev"
-                        />
+                      <p className="text-[11px] leading-5 text-muted-foreground">
+                        Review and adjust the public profile links used during
+                        autofill. These are also consumed by the profile generator.
+                      </p>
+                      <div className="rounded-lg border border-border/60 bg-muted/30 p-3 text-[11px] leading-5 text-muted-foreground">
+                        Tip: keep your strongest links updated here. The autofill flow
+                        uses them as fallback context when specific structured fields are
+                        missing.
                       </div>
                     </AccordionContent>
                   </AccordionItem>
@@ -565,7 +686,12 @@ export default function App() {
                 </Accordion>
 
                 <div className="grid gap-2 border-t pt-4">
-                  <Label className="text-xs font-bold">Full Resume Text</Label>
+                  <div className="flex items-center justify-between gap-3">
+                    <Label className="text-xs font-bold">Full Resume Text</Label>
+                    <span className="text-[10px] text-muted-foreground">
+                      Main source for AI extraction
+                    </span>
+                  </div>
                   <Textarea
                     {...form.register("resume")}
                     placeholder="Paste your full CV content here..."
@@ -613,14 +739,14 @@ export default function App() {
                     {...form.register("model")}
                     className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <option value="gemini-1.5-flash">
-                      Gemini 1.5 Flash (Fast)
+                    <option value="gemini-2.5-flash">
+                      Gemini 2.5 Flash (Recommended)
                     </option>
-                    <option value="gemini-1.5-pro">
-                      Gemini 1.5 Pro (Smart)
+                    <option value="gemini-2.5-flash-lite">
+                      Gemini 2.5 Flash-Lite (Cheapest)
                     </option>
-                    <option value="gemini-2.0-flash">
-                      Gemini 2.0 Flash (Fastest)
+                    <option value="gemini-2.5-pro">
+                      Gemini 2.5 Pro (Best quality)
                     </option>
                   </select>
                 </div>
