@@ -1,23 +1,389 @@
+const WIDGET_STORAGE_KEY = "floatingWidgetState";
+const WIDGET_DATASET_KEY = "jobExtensionFieldId";
+const WIDGET_HOST_ID = "job-extension-widget-host";
+const WIDGET_BUBBLE_SIZE = 56;
+const WIDGET_PANEL_WIDTH = 420;
+const WIDGET_PANEL_HEIGHT = 680;
+const WIDGET_MARGIN = 16;
+const WIDGET_GAP = 12;
+const WIDGET_IFRAME_URL = chrome.runtime.getURL("index.html?embedded=1");
+
+type WidgetState = {
+  isOpen: boolean;
+  x: number;
+  y: number;
+};
+
+type FieldDescriptor = {
+  id: string;
+  tagName: string;
+  type: string;
+  name: string;
+  placeholder: string;
+  label: string;
+};
+
+let widgetState: WidgetState | null = null;
+let widgetReady = false;
+let bubbleButton: HTMLButtonElement | null = null;
+let widgetPanel: HTMLDivElement | null = null;
+let widgetFrame: HTMLIFrameElement | null = null;
+
 chrome.runtime.onMessage.addListener(
   (
-    request: any,
+    request: { action?: string; payload?: { fieldId: string; value: string } },
     _sender: chrome.runtime.MessageSender,
-    sendResponse: (response?: any) => void,
+    sendResponse: (response?: unknown) => void,
   ) => {
     if (request.action === "SCAN_FOR_FIELDS") {
       const fields = scanFields();
       const jobDescription = extractJobDescription();
       sendResponse({ fields, jobDescription });
-    } else if (request.action === "SET_FIELD_VALUE") {
+      return true;
+    }
+
+    if (request.action === "SET_FIELD_VALUE" && request.payload) {
       const success = setFieldValue(
         request.payload.fieldId,
         request.payload.value,
       );
       sendResponse({ success });
+      return true;
     }
-    return true;
+
+    if (request.action === "TOGGLE_OVERLAY_WIDGET") {
+      ensureWidget()
+        .then(() => {
+          if (widgetState) {
+            setWidgetOpen(!widgetState.isOpen);
+          }
+          sendResponse({ success: true });
+        })
+        .catch((error: Error) => {
+          sendResponse({ success: false, error: error.message });
+        });
+      return true;
+    }
+
+    return false;
   },
 );
+
+if (document.body) {
+  void ensureWidget();
+} else {
+  window.addEventListener(
+    "DOMContentLoaded",
+    () => {
+      void ensureWidget();
+    },
+    { once: true },
+  );
+}
+
+window.addEventListener("resize", () => {
+  if (!widgetReady || !widgetState) return;
+
+  const clamped = clampWidgetPosition(widgetState.x, widgetState.y);
+  widgetState = { ...widgetState, ...clamped };
+  applyWidgetPosition();
+  void saveWidgetState();
+});
+
+window.addEventListener("message", (event: MessageEvent) => {
+  if (event.source !== widgetFrame?.contentWindow) return;
+
+  if (
+    event.data &&
+    typeof event.data === "object" &&
+    event.data.source === "job-extension-ui" &&
+    event.data.type === "MINIMIZE_WIDGET"
+  ) {
+    setWidgetOpen(false);
+  }
+});
+
+async function ensureWidget() {
+  if (widgetReady) return;
+  if (!document.body) throw new Error("Document body is not available");
+
+  widgetState = await loadWidgetState();
+
+  const host = document.createElement("div");
+  host.id = WIDGET_HOST_ID;
+
+  const shadowRoot = host.attachShadow({ mode: "open" });
+  const style = document.createElement("style");
+  style.textContent = `
+    :host {
+      all: initial;
+    }
+
+    .viewport {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 2147483647;
+      font-family: Inter, system-ui, sans-serif;
+    }
+
+    .bubble {
+      position: fixed;
+      width: ${WIDGET_BUBBLE_SIZE}px;
+      height: ${WIDGET_BUBBLE_SIZE}px;
+      border: none;
+      border-radius: 999px;
+      background: linear-gradient(135deg, #111827 0%, #2563eb 100%);
+      color: #fff;
+      box-shadow: 0 18px 45px rgba(15, 23, 42, 0.32);
+      cursor: grab;
+      pointer-events: auto;
+      display: grid;
+      place-items: center;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      user-select: none;
+      touch-action: none;
+    }
+
+    .bubble:active {
+      cursor: grabbing;
+    }
+
+    .panel {
+      position: fixed;
+      width: ${WIDGET_PANEL_WIDTH}px;
+      height: ${WIDGET_PANEL_HEIGHT}px;
+      border-radius: 24px;
+      overflow: hidden;
+      background: rgba(255, 255, 255, 0.96);
+      box-shadow: 0 24px 70px rgba(15, 23, 42, 0.28);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      pointer-events: auto;
+      opacity: 0;
+      transform: scale(0.96);
+      transform-origin: bottom right;
+      transition:
+        opacity 180ms ease,
+        transform 180ms ease;
+      visibility: hidden;
+      backdrop-filter: blur(16px);
+    }
+
+    .panel.open {
+      opacity: 1;
+      transform: scale(1);
+      visibility: visible;
+    }
+
+    .frame {
+      width: 100%;
+      height: 100%;
+      border: none;
+      background: transparent;
+    }
+
+    @media (max-width: 640px) {
+      .panel {
+        width: min(calc(100vw - ${WIDGET_MARGIN * 2}px), ${WIDGET_PANEL_WIDTH}px);
+        height: min(calc(100vh - ${WIDGET_MARGIN * 2}px), ${WIDGET_PANEL_HEIGHT}px);
+      }
+    }
+  `;
+
+  const viewport = document.createElement("div");
+  viewport.className = "viewport";
+
+  bubbleButton = document.createElement("button");
+  bubbleButton.type = "button";
+  bubbleButton.className = "bubble";
+  bubbleButton.title = "Open AI Job Autofill";
+  bubbleButton.setAttribute("aria-label", "Open AI Job Autofill");
+  bubbleButton.textContent = "AI";
+
+  widgetPanel = document.createElement("div");
+  widgetPanel.className = "panel";
+
+  widgetFrame = document.createElement("iframe");
+  widgetFrame.className = "frame";
+  widgetFrame.src = WIDGET_IFRAME_URL;
+  widgetFrame.title = "AI Job Autofill";
+  widgetPanel.appendChild(widgetFrame);
+
+  viewport.appendChild(bubbleButton);
+  viewport.appendChild(widgetPanel);
+  shadowRoot.appendChild(style);
+  shadowRoot.appendChild(viewport);
+  document.documentElement.appendChild(host);
+
+  bindWidgetEvents();
+  applyWidgetPosition();
+  setWidgetOpen(widgetState.isOpen, false);
+
+  widgetReady = true;
+}
+
+function bindWidgetEvents() {
+  if (!bubbleButton) return;
+
+  let startX = 0;
+  let startY = 0;
+  let originX = 0;
+  let originY = 0;
+  let pointerId: number | null = null;
+  let dragged = false;
+
+  bubbleButton.addEventListener("pointerdown", (event: PointerEvent) => {
+    if (!widgetState) return;
+
+    pointerId = event.pointerId;
+    startX = event.clientX;
+    startY = event.clientY;
+    originX = widgetState.x;
+    originY = widgetState.y;
+    dragged = false;
+
+    bubbleButton?.setPointerCapture(pointerId);
+    event.preventDefault();
+  });
+
+  bubbleButton.addEventListener("pointermove", (event: PointerEvent) => {
+    if (!widgetState || pointerId !== event.pointerId) return;
+
+    const deltaX = event.clientX - startX;
+    const deltaY = event.clientY - startY;
+
+    if (!dragged && Math.hypot(deltaX, deltaY) > 4) {
+      dragged = true;
+    }
+
+    if (!dragged) return;
+
+    const nextPosition = clampWidgetPosition(originX + deltaX, originY + deltaY);
+    widgetState = { ...widgetState, ...nextPosition };
+    applyWidgetPosition();
+  });
+
+  bubbleButton.addEventListener("pointerup", async (event: PointerEvent) => {
+    if (pointerId !== event.pointerId) return;
+
+    bubbleButton?.releasePointerCapture(event.pointerId);
+    pointerId = null;
+
+    if (dragged) {
+      await saveWidgetState();
+      return;
+    }
+
+    setWidgetOpen(!(widgetState?.isOpen ?? false));
+  });
+
+  bubbleButton.addEventListener("pointercancel", async (event: PointerEvent) => {
+    if (pointerId !== event.pointerId) return;
+
+    bubbleButton?.releasePointerCapture(event.pointerId);
+    pointerId = null;
+
+    if (dragged) {
+      await saveWidgetState();
+    }
+  });
+
+  bubbleButton.addEventListener("keydown", (event: KeyboardEvent) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+
+    event.preventDefault();
+    setWidgetOpen(!(widgetState?.isOpen ?? false));
+  });
+}
+
+function clampWidgetPosition(x: number, y: number) {
+  const maxX = Math.max(WIDGET_MARGIN, window.innerWidth - WIDGET_BUBBLE_SIZE - WIDGET_MARGIN);
+  const maxY = Math.max(WIDGET_MARGIN, window.innerHeight - WIDGET_BUBBLE_SIZE - WIDGET_MARGIN);
+
+  return {
+    x: Math.min(Math.max(WIDGET_MARGIN, x), maxX),
+    y: Math.min(Math.max(WIDGET_MARGIN, y), maxY),
+  };
+}
+
+function applyWidgetPosition() {
+  if (!widgetState || !bubbleButton || !widgetPanel) return;
+
+  const bubbleLeft = `${widgetState.x}px`;
+  const bubbleTop = `${widgetState.y}px`;
+
+  bubbleButton.style.left = bubbleLeft;
+  bubbleButton.style.top = bubbleTop;
+
+  const viewportWidth = window.innerWidth;
+  const viewportHeight = window.innerHeight;
+  const panelWidth = Math.min(WIDGET_PANEL_WIDTH, viewportWidth - WIDGET_MARGIN * 2);
+  const panelHeight = Math.min(WIDGET_PANEL_HEIGHT, viewportHeight - WIDGET_MARGIN * 2);
+  const preferredLeft = widgetState.x + WIDGET_BUBBLE_SIZE - panelWidth;
+  const alignedLeft = Math.min(
+    Math.max(WIDGET_MARGIN, preferredLeft),
+    Math.max(WIDGET_MARGIN, viewportWidth - panelWidth - WIDGET_MARGIN),
+  );
+
+  const topAbove = widgetState.y - panelHeight - WIDGET_GAP;
+  const topBelow = widgetState.y + WIDGET_BUBBLE_SIZE + WIDGET_GAP;
+  const alignedTop =
+    topAbove >= WIDGET_MARGIN
+      ? topAbove
+      : Math.min(
+          topBelow,
+          Math.max(WIDGET_MARGIN, viewportHeight - panelHeight - WIDGET_MARGIN),
+        );
+
+  widgetPanel.style.left = `${alignedLeft}px`;
+  widgetPanel.style.top = `${alignedTop}px`;
+}
+
+function setWidgetOpen(nextOpen: boolean, persist = true) {
+  if (!widgetState || !widgetPanel) return;
+
+  widgetState = { ...widgetState, isOpen: nextOpen };
+  widgetPanel.classList.toggle("open", nextOpen);
+
+  if (persist) {
+    void saveWidgetState();
+  }
+}
+
+function loadWidgetState(): Promise<WidgetState> {
+  return new Promise((resolve) => {
+    chrome.storage.local.get([WIDGET_STORAGE_KEY], (result) => {
+      const storedState = result[WIDGET_STORAGE_KEY] as Partial<WidgetState> | undefined;
+      const defaults = {
+        x: window.innerWidth - WIDGET_BUBBLE_SIZE - 24,
+        y: window.innerHeight - WIDGET_BUBBLE_SIZE - 24,
+        isOpen: false,
+      };
+
+      const resolved = {
+        ...defaults,
+        ...(storedState ?? {}),
+      };
+
+      resolve({
+        ...resolved,
+        ...clampWidgetPosition(resolved.x, resolved.y),
+      });
+    });
+  });
+}
+
+function saveWidgetState(): Promise<void> {
+  if (!widgetState) return Promise.resolve();
+
+  return new Promise((resolve) => {
+    chrome.storage.local.set({ [WIDGET_STORAGE_KEY]: widgetState }, () => {
+      resolve();
+    });
+  });
+}
 
 function extractJobDescription() {
   const selectors = [
@@ -55,7 +421,7 @@ function extractJobDescription() {
   return document.body.innerText.substring(0, 10000);
 }
 
-function scanFields() {
+function scanFields(): FieldDescriptor[] {
   const inputElements = Array.from(
     document.querySelectorAll("input, textarea, select"),
   ) as (HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement)[];
@@ -66,6 +432,8 @@ function scanFields() {
       return (
         style.display !== "none" &&
         style.visibility !== "hidden" &&
+        !el.disabled &&
+        !el.hasAttribute("readonly") &&
         el.type !== "hidden" &&
         el.type !== "submit" &&
         el.type !== "button"
@@ -90,8 +458,11 @@ function scanFields() {
       if (!label && el.getAttribute("aria-labelledby")) {
         const labeledBy = el.getAttribute("aria-labelledby");
         if (labeledBy) {
-          const labelEl = document.getElementById(labeledBy);
-          if (labelEl) label = labelEl.textContent?.trim() || "";
+          label = labeledBy
+            .split(/\s+/)
+            .map((id) => document.getElementById(id)?.textContent?.trim() || "")
+            .filter(Boolean)
+            .join(" ");
         }
       }
 
@@ -112,17 +483,24 @@ function scanFields() {
         }
       }
 
+      const fieldId =
+        el.id ||
+        el.name ||
+        el.dataset[WIDGET_DATASET_KEY] ||
+        `field-${crypto.randomUUID()}`;
+
+      if (!el.id && !el.name) {
+        el.dataset[WIDGET_DATASET_KEY] = fieldId;
+      }
+
       return {
-        id:
-          el.id ||
-          el.name ||
-          `field-${Math.random().toString(36).substr(2, 9)}`,
+        id: fieldId,
         tagName: el.tagName,
         type: el.type,
         name: el.name,
         placeholder:
           "placeholder" in el ? (el as HTMLInputElement).placeholder : "",
-        label: label,
+        label,
       };
     });
 }
@@ -132,14 +510,27 @@ function scanFields() {
  * by using the native prototype setters and firing appropriate events.
  */
 function setFieldValue(fieldId: string, value: string) {
-  const el: any =
-    document.getElementById(fieldId) ||
-    document.querySelector(`[name="${fieldId}"]`);
+  const el =
+    (document.getElementById(fieldId) as
+      | HTMLInputElement
+      | HTMLTextAreaElement
+      | HTMLSelectElement
+      | null) ||
+    (document.querySelector(`[name="${fieldId}"]`) as
+      | HTMLInputElement
+      | HTMLTextAreaElement
+      | HTMLSelectElement
+      | null) ||
+    (document.querySelector(
+      `[data-${camelToKebabCase(WIDGET_DATASET_KEY)}="${fieldId}"]`,
+    ) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null);
 
   if (!el) return false;
 
   // Handle Checkboxes/Radios
   if (el.type === "checkbox" || el.type === "radio") {
+    if (!(el instanceof HTMLInputElement)) return false;
+
     const shouldBeChecked =
       value === "true" || value === "yes" || value === "Sim";
     if (el.checked !== shouldBeChecked) {
@@ -178,4 +569,8 @@ function setFieldValue(fieldId: string, value: string) {
   el.dispatchEvent(new Event("change", { bubbles: true }));
 
   return true;
+}
+
+function camelToKebabCase(value: string) {
+  return value.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
 }

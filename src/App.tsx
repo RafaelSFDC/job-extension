@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
+import "./App.css";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./components/ui/tabs";
 import {
   Card,
@@ -24,6 +25,7 @@ import { Toaster } from "./components/ui/sonner";
 import { toast } from "sonner";
 import {
   Loader2,
+  Minimize2,
   Settings,
   User,
   Wand2,
@@ -60,17 +62,90 @@ const profileSchema = z.object({
   }),
 });
 
-type ProfileFormValues = z.infer<typeof profileSchema>;
+type ProfileFormValues = z.input<typeof profileSchema>;
+
+type FieldDescriptor = {
+  id: string;
+  label: string;
+  type: string;
+  placeholder: string;
+};
+
+type ScanFieldsResponse = {
+  fields: FieldDescriptor[];
+  jobDescription: string;
+};
+
+type FillFormResponse = {
+  success: boolean;
+  answers?: Record<string, unknown>;
+  error?: string;
+};
+
+const STORAGE_KEYS = [
+  "apiKey",
+  "model",
+  "customPrompt",
+  "resume",
+  "personalInfo",
+];
+const DEFAULT_MODEL = "gemini-1.5-flash";
+
+function getActiveTabId() {
+  return new Promise<number>((resolve, reject) => {
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+
+      const activeTabId = tabs[0]?.id;
+      if (!activeTabId) {
+        reject(new Error("No active tab found"));
+        return;
+      }
+
+      resolve(activeTabId);
+    });
+  });
+}
+
+function sendMessageToTab<TResponse>(tabId: number, message: unknown) {
+  return new Promise<TResponse>((resolve, reject) => {
+    chrome.tabs.sendMessage(tabId, message, (response: TResponse) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+
+      resolve(response);
+    });
+  });
+}
+
+function sendRuntimeMessage<TResponse>(message: unknown) {
+  return new Promise<TResponse>((resolve, reject) => {
+    chrome.runtime.sendMessage(message, (response: TResponse) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+
+      resolve(response);
+    });
+  });
+}
 
 export default function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [loadingStep, setLoadingStep] = useState("");
+  const isEmbedded = new URLSearchParams(window.location.search).get("embedded") === "1";
 
-  const form = useForm({
+  const form = useForm<ProfileFormValues>({
     resolver: zodResolver(profileSchema),
     defaultValues: {
       apiKey: "",
-      model: "gemini-1.5-flash",
+      model: DEFAULT_MODEL,
       customPrompt: "",
       resume: "",
       personalInfo: {
@@ -96,31 +171,26 @@ export default function App() {
   });
 
   useEffect(() => {
-    chrome.storage.local.get(
-      ["apiKey", "model", "customPrompt", "resume", "personalInfo"],
-      (result) => {
-        if (Object.keys(result).length > 0) {
-          form.reset({
-            apiKey: typeof result.apiKey === "string" ? result.apiKey : "",
-            model:
-              typeof result.model === "string"
-                ? result.model
-                : "gemini-1.5-flash",
-            customPrompt:
-              typeof result.customPrompt === "string"
-                ? result.customPrompt
-                : "",
-            resume: typeof result.resume === "string" ? result.resume : "",
-            personalInfo: {
-              ...form.getValues().personalInfo,
-              ...(typeof result.personalInfo === "object"
-                ? result.personalInfo
-                : {}),
-            },
-          });
-        }
-      },
-    );
+    chrome.storage.local.get(STORAGE_KEYS, (result) => {
+      if (chrome.runtime.lastError) {
+        toast.error(chrome.runtime.lastError.message);
+        return;
+      }
+
+      if (Object.keys(result).length > 0) {
+        form.reset({
+          apiKey: typeof result.apiKey === "string" ? result.apiKey : "",
+          model: typeof result.model === "string" ? result.model : DEFAULT_MODEL,
+          customPrompt:
+            typeof result.customPrompt === "string" ? result.customPrompt : "",
+          resume: typeof result.resume === "string" ? result.resume : "",
+          personalInfo: {
+            ...form.getValues().personalInfo,
+            ...(typeof result.personalInfo === "object" ? result.personalInfo : {}),
+          },
+        });
+      }
+    });
   }, [form]);
 
   const onSave = (data: ProfileFormValues) => {
@@ -144,87 +214,113 @@ export default function App() {
     setLoadingStep("Scanning page...");
 
     try {
-      const [tab] = await chrome.tabs.query({
-        active: true,
-        currentWindow: true,
+      const tabId = await getActiveTabId();
+      const scanResponse = await sendMessageToTab<ScanFieldsResponse>(tabId, {
+        action: "SCAN_FOR_FIELDS",
       });
-      if (!tab?.id) throw new Error("No active tab found");
 
-      chrome.tabs.sendMessage(
-        tab.id,
-        { action: "SCAN_FOR_FIELDS" },
-        async (scanResponse: { fields: any[]; jobDescription: string }) => {
-          if (!scanResponse?.fields || scanResponse.fields.length === 0) {
-            toast.error("No form fields detected on this page.");
-            setIsLoading(false);
-            return;
-          }
+      if (!scanResponse?.fields?.length) {
+        toast.error("No form fields detected on this page.");
+        return;
+      }
 
-          const { fields, jobDescription } = scanResponse;
-          setLoadingStep(`Analyzing ${fields.length} fields...`);
+      const { fields, jobDescription } = scanResponse;
+      setLoadingStep(`Analyzing ${fields.length} fields...`);
 
-          try {
-            const fillResponse = await chrome.runtime.sendMessage({
-              action: "FILL_FORM",
-              payload: {
-                fields,
-                resume: values.resume,
-                jobDescription,
-                personalInfo: values.personalInfo,
-                apiKey: values.apiKey,
-                model: values.model,
-                customPrompt: values.customPrompt,
-              },
-            });
-
-            if (fillResponse?.success && fillResponse.answers) {
-              const answers = fillResponse.answers;
-              let filledCount = 0;
-
-              setLoadingStep("Filling form...");
-              for (const [fieldId, value] of Object.entries(answers)) {
-                if (value !== undefined && tab.id !== undefined) {
-                  chrome.tabs.sendMessage(tab.id, {
-                    action: "SET_FIELD_VALUE",
-                    payload: { fieldId, value: String(value || "") },
-                  });
-                  filledCount++;
-                }
-              }
-
-              toast.success(`Done! Filled ${filledCount} fields.`);
-            } else {
-              throw new Error(
-                fillResponse?.error || "AI failed to generate answers.",
-              );
-            }
-          } catch (err: any) {
-            console.error("Error during batch fill:", err);
-            toast.error("AI Error: " + err.message);
-          } finally {
-            setIsLoading(false);
-          }
+      const fillResponse = await sendRuntimeMessage<FillFormResponse>({
+        action: "FILL_FORM",
+        payload: {
+          fields,
+          resume: values.resume,
+          jobDescription,
+          personalInfo: values.personalInfo,
+          apiKey: values.apiKey,
+          model: values.model,
+          customPrompt: values.customPrompt,
         },
+      });
+
+      if (!fillResponse?.success || !fillResponse.answers) {
+        throw new Error(fillResponse?.error || "AI failed to generate answers.");
+      }
+
+      setLoadingStep("Filling form...");
+
+      const answerEntries = Object.entries(fillResponse.answers).filter(
+        ([, value]) => value !== undefined,
       );
-    } catch (error: any) {
-      toast.error("Error: " + error.message);
+
+      const fillResults: number[] = await Promise.all(
+        answerEntries.map(async ([fieldId, value]) => {
+          const response = await sendMessageToTab<{ success: boolean }>(tabId, {
+            action: "SET_FIELD_VALUE",
+            payload: { fieldId, value: String(value ?? "") },
+          });
+
+          return response?.success ? 1 : 0;
+        }),
+      );
+
+      const filledCount = fillResults.reduce((total, current) => total + current, 0);
+      toast.success(`Done! Filled ${filledCount} fields.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error("Error during autofill:", error);
+      toast.error("Error: " + message);
+    } finally {
       setIsLoading(false);
     }
   };
 
+  const handleMinimize = () => {
+    window.parent.postMessage(
+      {
+        source: "job-extension-ui",
+        type: "MINIMIZE_WIDGET",
+      },
+      "*",
+    );
+  };
+
   return (
-    <div className="w-[400px] p-4 bg-background min-h-[500px]">
-      <div className="flex items-center justify-between mb-6">
-        <h1 className="text-xl font-bold flex items-center gap-2">
-          <Wand2 className="w-5 h-5 text-primary" />
-          AI Job Autofill
-        </h1>
-        <ModeToggle />
+    <div
+      className={`bg-background text-foreground ${
+        isEmbedded
+          ? "h-full min-h-full rounded-[24px] border border-border/60 shadow-2xl"
+          : "w-[400px] min-h-[500px]"
+      }`}
+    >
+      <div className="flex items-center justify-between border-b border-border/60 px-4 py-4">
+        <div>
+          <h1 className="flex items-center gap-2 text-xl font-bold">
+            <Wand2 className="h-5 w-5 text-primary" />
+            AI Job Autofill
+          </h1>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Resume, AI prompts and one-click autofill in the current tab.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <ModeToggle />
+          {isEmbedded && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={handleMinimize}
+              className="h-8 w-8 rounded-full"
+            >
+              <Minimize2 className="h-4 w-4" />
+              <span className="sr-only">Minimize widget</span>
+            </Button>
+          )}
+        </div>
       </div>
 
-      <form onSubmit={form.handleSubmit(onSave)}>
+      <form onSubmit={form.handleSubmit(onSave)} className="p-4">
         <Tabs defaultValue="fill" className="w-full">
-          <TabsList className="grid w-full grid-cols-3 mb-4">
+          <TabsList className="mb-4 grid w-full grid-cols-3">
             <TabsTrigger value="fill">Fill</TabsTrigger>
             <TabsTrigger value="profile">Profile</TabsTrigger>
             <TabsTrigger value="settings">Settings</TabsTrigger>
@@ -286,7 +382,11 @@ export default function App() {
                   Your Profile
                 </CardTitle>
               </CardHeader>
-              <CardContent className="space-y-4 max-h-[420px] overflow-y-auto pr-2 custom-scrollbar">
+              <CardContent
+                className={`custom-scrollbar space-y-4 overflow-y-auto pr-2 ${
+                  isEmbedded ? "max-h-[500px]" : "max-h-[420px]"
+                }`}
+              >
                 <Accordion type="single" collapsible className="w-full">
                   <AccordionItem value="basics">
                     <AccordionTrigger className="text-xs font-semibold hover:no-underline">
@@ -336,12 +436,17 @@ export default function App() {
                         />
                       </div>
                       <div className="grid gap-1">
-                        <Label className="text-[10px]">
-                          GitHub / Portfolio
-                        </Label>
+                        <Label className="text-[10px]">GitHub URL</Label>
                         <Input
                           {...form.register("personalInfo.github")}
                           placeholder="github.com/..."
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label className="text-[10px]">Portfolio URL</Label>
+                        <Input
+                          {...form.register("personalInfo.portfolio")}
+                          placeholder="portfolio.dev"
                         />
                       </div>
                     </AccordionContent>
@@ -446,6 +551,13 @@ export default function App() {
                         <Input
                           {...form.register("personalInfo.englishLevel")}
                           placeholder="Fluent"
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label className="text-[10px]">University</Label>
+                        <Input
+                          {...form.register("personalInfo.university")}
+                          placeholder="USP"
                         />
                       </div>
                     </AccordionContent>

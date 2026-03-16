@@ -2,12 +2,11 @@
   "manifest_version": 3,
   "name": "AI Job Autofill",
   "version": "1.0.0",
-  "description": "Automatically fill job application forms using Gemini 3.0 Flash",
-  "action": {},
-  "permissions": ["storage", "activeTab", "scripting", "sidePanel"],
-  "side_panel": {
-    "default_path": "index.html"
+  "description": "Automatically fill job application forms using Gemini AI",
+  "action": {
+    "default_title": "Toggle AI Job Autofill"
   },
+  "permissions": ["storage", "activeTab", "scripting"],
   "background": {
     "service_worker": "src/background/index.ts",
     "type": "module"

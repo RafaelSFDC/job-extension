@@ -1,31 +1,61 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
-chrome.sidePanel
-  .setPanelBehavior({ openPanelOnActionClick: true })
-  .catch((error) => console.error(error));
+type FillFormRequest = {
+  action?: string;
+  payload?: FillFormPayload;
+};
+
+type FillFormPayload = {
+  fields: Array<{
+    id: string;
+    label: string;
+    type: string;
+    placeholder: string;
+  }>;
+  resume: string;
+  jobDescription: string;
+  personalInfo?: Record<string, string>;
+  apiKey: string;
+  customPrompt?: string;
+  model?: string;
+};
+
+type FillFormResponse = {
+  success: boolean;
+  answers?: Record<string, unknown>;
+  error?: string;
+};
+
+chrome.action.onClicked.addListener((tab) => {
+  if (!tab.id) return;
+
+  chrome.tabs.sendMessage(tab.id, { action: "TOGGLE_OVERLAY_WIDGET" }, () => {
+    if (chrome.runtime.lastError) {
+      console.warn("Unable to toggle overlay widget:", chrome.runtime.lastError.message);
+    }
+  });
+});
 
 chrome.runtime.onMessage.addListener(
   (
-    request: any,
+    request: FillFormRequest,
     _sender: chrome.runtime.MessageSender,
-    sendResponse: (response?: any) => void,
+    sendResponse: (response?: FillFormResponse) => void,
   ) => {
     if (request.action === "FILL_FORM") {
       handleFillForm(request.payload).then(sendResponse);
       return true;
     }
+
+    return false;
   },
 );
 
-async function handleFillForm(payload: {
-  fields: any[];
-  resume: string;
-  jobDescription: string;
-  personalInfo: any;
-  apiKey: string;
-  customPrompt?: string;
-  model?: string;
-}) {
+async function handleFillForm(payload?: FillFormPayload): Promise<FillFormResponse> {
+  if (!payload) {
+    return { success: false, error: "Missing form payload." };
+  }
+
   const {
     fields,
     resume,
@@ -52,7 +82,8 @@ async function handleFillForm(payload: {
       Phone: ${personalInfo?.phone || "N/A"}
       Location: ${personalInfo?.city || "N/A"}, ${personalInfo?.state || "N/A"}, ${personalInfo?.country || "N/A"} (${personalInfo?.zipCode || "N/A"})
       LinkedIn: ${personalInfo?.linkedin || "N/A"}
-      GitHub/Portfolio: ${personalInfo?.github || "N/A"}
+      GitHub: ${personalInfo?.github || "N/A"}
+      Portfolio: ${personalInfo?.portfolio || "N/A"}
 
       Professional Context:
       Current Role: ${personalInfo?.currentRole || "N/A"}
@@ -60,6 +91,7 @@ async function handleFillForm(payload: {
       Salary Expectation: ${personalInfo?.salaryExpectation || "N/A"}
       Notice Period: ${personalInfo?.noticePeriod || "N/A"}
       Highest Degree: ${personalInfo?.highestDegree || "N/A"}
+      University: ${personalInfo?.university || "N/A"}
       English Level: ${personalInfo?.englishLevel || "N/A"}
 
       User Resume:
@@ -108,12 +140,15 @@ async function handleFillForm(payload: {
     try {
       const parsedAnswers = JSON.parse(jsonMatch[0]);
       return { success: true, answers: parsedAnswers };
-    } catch (parseError) {
+    } catch {
       console.error("Failed to parse extracted JSON:", jsonMatch[0]);
       return { success: false, error: "AI returned invalid JSON structure" };
     }
-  } catch (error: any) {
+  } catch (error) {
     console.error("Gemini API Error:", error);
-    return { success: false, error: error.message };
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : "Unknown Gemini error",
+    };
   }
 }
