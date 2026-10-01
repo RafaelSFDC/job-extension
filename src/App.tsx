@@ -113,6 +113,7 @@ type ReviewSuggestion = FillSuggestion & {
   accepted: boolean;
   editedValue: string;
   originalValue: string;
+  applyStatus?: "applied" | "failed" | null;
 };
 
 type ReviewSummary = {
@@ -371,14 +372,11 @@ export default function App() {
 
   const handleAnalyze = async () => {
     const currentValues = form.getValues();
-    if (!currentValues.apiKey) {
-      toast.error("Please enter your Gemini API Key in Settings.");
-      return;
-    }
-    if (!currentValues.rawSources.resume.trim()) {
-      toast.error("Please enter your resume content in Profile.");
-      setActiveTab("profile");
-      return;
+    const hasApiKey = Boolean(currentValues.apiKey?.trim());
+    if (!hasApiKey) {
+      toast.info("No Gemini API key set. Only deterministic profile rules will run.");
+    } else if (!currentValues.rawSources.resume.trim()) {
+      toast.info("Resume is empty, AI suggestions will have limited context.");
     }
 
     setIsAnalyzing(true);
@@ -454,41 +452,52 @@ export default function App() {
       return;
     }
 
-    setIsApplying(true);
-    try {
-      const tab = await getActiveTab();
-      const filtered = reviewSuggestions.filter((suggestion) => {
-        if (mode === "high-confidence") {
-          return suggestion.accepted && suggestion.confidence === "high";
+      setIsApplying(true);
+      try {
+        const tab = await getActiveTab();
+        const filtered = reviewSuggestions.filter((suggestion) => {
+          if (mode === "high-confidence") {
+            return suggestion.accepted && suggestion.confidence === "high";
+          }
+          return suggestion.accepted;
+        });
+
+        if (!filtered.length) {
+          toast.error("No suggestions selected for filling.");
+          return;
         }
-        return suggestion.accepted;
-      });
 
-      if (!filtered.length) {
-        toast.error("No suggestions selected for filling.");
-        return;
-      }
+        const results = await Promise.all(
+          filtered.map(async (suggestion) => {
+            const response = await sendMessageToTab<{ success: boolean }>(tab.id!, {
+              action: "SET_FIELD_VALUE",
+              payload: {
+                fieldId: suggestion.fieldId,
+                value: suggestion.editedValue,
+              },
+            });
+            return { suggestion, success: Boolean(response?.success) };
+          }),
+        );
 
-      const results = await Promise.all(
-        filtered.map(async (suggestion) => {
-          const response = await sendMessageToTab<{ success: boolean }>(tab.id!, {
-            action: "SET_FIELD_VALUE",
-            payload: {
-              fieldId: suggestion.fieldId,
-              value: suggestion.editedValue,
-            },
-          });
-          return { suggestion, success: Boolean(response?.success) };
-        }),
-      );
+        setReviewSuggestions((current) =>
+          current.map((suggestion) => {
+            const result = results.find(
+              (item) => item.suggestion.fieldId === suggestion.fieldId,
+            );
+            if (!result) return suggestion;
+            return { ...suggestion, applyStatus: result.success ? "applied" : "failed" };
+          }),
+        );
 
-      const appliedCount = results.filter((result) => result.success).length;
-      const failedFieldLabels = results
-        .filter((result) => !result.success)
-        .map((result) => result.suggestion.label);
-      const manuallyEditedFieldLabels = filtered
-        .filter((suggestion) => suggestion.editedValue !== suggestion.originalValue)
-        .map((suggestion) => suggestion.label);
+        const appliedCount = results.filter((result) => result.success).length;
+        const failedCount = results.length - appliedCount;
+        const failedFieldLabels = results
+          .filter((result) => !result.success)
+          .map((result) => result.suggestion.label);
+        const manuallyEditedFieldLabels = filtered
+          .filter((suggestion) => suggestion.editedValue !== suggestion.originalValue)
+          .map((suggestion) => suggestion.label);
 
       const domain = normalizeDomain(reviewSummary.siteUrl);
       const entry: SiteHistoryEntry = {
@@ -515,7 +524,11 @@ export default function App() {
         nextHistory,
       );
 
-      toast.success(`Applied ${appliedCount} suggestions.`);
+      if (failedCount > 0) {
+        toast.warning(`Applied ${appliedCount}, failed ${failedCount}.`);
+      } else {
+        toast.success(`Applied ${appliedCount} suggestions.`);
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to apply suggestions.");
     } finally {
@@ -599,6 +612,19 @@ export default function App() {
         suggestion.fieldId === fieldId ? { ...suggestion, ...patch } : suggestion,
       ),
     );
+  };
+
+  const highlightFieldOnPage = async (fieldId: string) => {
+    if (!reviewSummary) return;
+    try {
+      const tab = await getActiveTab();
+      await sendMessageToTab(tab.id!, {
+        action: "HIGHLIGHT_FIELD",
+        payload: { fieldId },
+      });
+    } catch {
+      // Highlighting is best-effort; ignore failures.
+    }
   };
 
   const handleUnlockOverrides = async () => {
@@ -754,28 +780,39 @@ export default function App() {
                 {reviewSuggestions.length > 0 && (
                   <div className="space-y-3">
                     <div className="flex flex-wrap gap-2">
-                      <Button
-                        type="button"
-                        onClick={() => void handleApplySuggestions("approved")}
-                        disabled={isApplying}
-                      >
-                        {isApplying ? (
+                      {(() => {
+                        const approvedCount = reviewSuggestions.filter((s) => s.accepted).length;
+                        const highConfidenceCount = reviewSuggestions.filter(
+                          (s) => s.accepted && s.confidence === "high",
+                        ).length;
+
+                        return (
                           <>
-                            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                            Applying...
+                            <Button
+                              type="button"
+                              onClick={() => void handleApplySuggestions("approved")}
+                              disabled={isApplying || approvedCount === 0}
+                            >
+                              {isApplying ? (
+                                <>
+                                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                  Applying...
+                                </>
+                              ) : (
+                                `Fill Approved (${approvedCount})`
+                              )}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              onClick={() => void handleApplySuggestions("high-confidence")}
+                              disabled={isApplying || highConfidenceCount === 0}
+                            >
+                              Fill High Confidence ({highConfidenceCount})
+                            </Button>
                           </>
-                        ) : (
-                          "Fill Approved"
-                        )}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        onClick={() => void handleApplySuggestions("high-confidence")}
-                        disabled={isApplying}
-                      >
-                        Fill High Confidence
-                      </Button>
+                        );
+                      })()}
                     </div>
 
                     <div className="custom-scrollbar max-h-[360px] space-y-3 overflow-y-auto pr-1">
@@ -785,7 +822,7 @@ export default function App() {
                         return (
                           <div
                             key={suggestion.fieldId}
-                            className="rounded-xl border border-border/70 bg-card p-3"
+                            className="rounded-xl border border-border/70 bg-card p-3 transition-colors focus-within:border-primary/60"
                           >
                             <div className="mb-2 flex items-start justify-between gap-3">
                               <div>
@@ -821,6 +858,16 @@ export default function App() {
                               <span className="rounded-full bg-muted px-2 py-1">
                                 risk: {suggestion.riskLevel}
                               </span>
+                              {suggestion.applyStatus === "applied" && (
+                                <span className="rounded-full bg-emerald-500/15 px-2 py-1 font-medium text-emerald-600 dark:text-emerald-400">
+                                  filled
+                                </span>
+                              )}
+                              {suggestion.applyStatus === "failed" && (
+                                <span className="rounded-full bg-red-500/15 px-2 py-1 font-medium text-red-600 dark:text-red-400">
+                                  failed
+                                </span>
+                              )}
                             </div>
 
                             {isLong ? (
@@ -831,6 +878,7 @@ export default function App() {
                                     editedValue: event.target.value,
                                   })
                                 }
+                                onFocus={() => void highlightFieldOnPage(suggestion.fieldId)}
                                 className="min-h-[110px] text-xs"
                               />
                             ) : (
@@ -841,6 +889,7 @@ export default function App() {
                                     editedValue: event.target.value,
                                   })
                                 }
+                                onFocus={() => void highlightFieldOnPage(suggestion.fieldId)}
                               />
                             )}
                           </div>
@@ -988,14 +1037,6 @@ export default function App() {
                               Generate Profile
                             </>
                           )}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          onClick={() => void handleGenerateProfile()}
-                          disabled={isGeneratingProfile}
-                        >
-                          Refresh from CV
                         </Button>
                       </div>
                       <p className="text-[11px] text-muted-foreground">

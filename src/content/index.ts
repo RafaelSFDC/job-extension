@@ -1,3 +1,4 @@
+const DEV_PORT = 5173;
 const WIDGET_STORAGE_KEY = "floatingWidgetState";
 const WIDGET_DATASET_KEY = "jobExtensionFieldId";
 const WIDGET_HOST_ID = "job-extension-widget-host";
@@ -6,12 +7,16 @@ const WIDGET_PANEL_WIDTH = 420;
 const WIDGET_PANEL_HEIGHT = 680;
 const WIDGET_MARGIN = 16;
 const WIDGET_GAP = 12;
-const WIDGET_IFRAME_URL = chrome.runtime.getURL("index.html?embedded=1");
 
 type WidgetState = {
   isOpen: boolean;
   x: number;
   y: number;
+};
+
+type FieldOption = {
+  value: string;
+  text: string;
 };
 
 type FieldDescriptor = {
@@ -22,31 +27,46 @@ type FieldDescriptor = {
   placeholder: string;
   label: string;
   required: boolean;
-  options?: Array<{
-    value: string;
-    text: string;
-  }>;
+  options?: FieldOption[];
   context: string;
   group: string;
   componentKind: string;
   riskLevel: "low" | "medium" | "high";
 };
 
+type IncomingMessage = {
+  action?: string;
+  payload?: {
+    fieldId?: string;
+    value?: string;
+  };
+};
+
+const WIDGET_IFRAME_URL =
+  import.meta.env.DEV
+    ? `http://localhost:${DEV_PORT}/index.html?embedded=1`
+    : chrome.runtime.getURL("index.html?embedded=1");
+
 let widgetState: WidgetState | null = null;
 let widgetReady = false;
+let frameRequested = false;
 let bubbleButton: HTMLButtonElement | null = null;
+let badgeCount: HTMLSpanElement | null = null;
 let widgetPanel: HTMLDivElement | null = null;
 let widgetFrame: HTMLIFrameElement | null = null;
+let highlightedElement: HTMLElement | null = null;
+let highlightTimer: number | undefined;
 
 chrome.runtime.onMessage.addListener(
   (
-    request: { action?: string; payload?: { fieldId: string; value: string } },
+    request: IncomingMessage,
     _sender: chrome.runtime.MessageSender,
     sendResponse: (response?: unknown) => void,
   ) => {
     if (request.action === "SCAN_FOR_FIELDS") {
       const fields = scanFields();
       const jobDescription = extractJobDescription();
+      updateBadge(fields.length);
       sendResponse({
         fields,
         jobDescription,
@@ -57,13 +77,15 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
-    if (request.action === "SET_FIELD_VALUE" && request.payload) {
-      const success = setFieldValue(
-        request.payload.fieldId,
-        request.payload.value,
-      );
+    if (request.action === "SET_FIELD_VALUE" && request.payload?.fieldId) {
+      const success = setFieldValue(request.payload.fieldId, request.payload.value ?? "");
       sendResponse({ success });
       return true;
+    }
+
+    if (request.action === "HIGHLIGHT_FIELD" && request.payload?.fieldId) {
+      sendResponse({ success: highlightField(request.payload.fieldId) });
+      return false;
     }
 
     if (request.action === "TOGGLE_OVERLAY_WIDGET") {
@@ -105,6 +127,14 @@ window.addEventListener("resize", () => {
   void saveWidgetState();
 });
 
+window.addEventListener("keydown", (event: KeyboardEvent) => {
+  if (event.key !== "Escape" || !widgetState?.isOpen) return;
+  if (isEventInsidePanel(event)) return;
+
+  event.preventDefault();
+  setWidgetOpen(false);
+});
+
 window.addEventListener("message", (event: MessageEvent) => {
   if (event.source !== widgetFrame?.contentWindow) return;
 
@@ -117,6 +147,11 @@ window.addEventListener("message", (event: MessageEvent) => {
     setWidgetOpen(false);
   }
 });
+
+function isEventInsidePanel(event: Event) {
+  if (!widgetPanel) return false;
+  return event.composedPath().includes(widgetPanel);
+}
 
 async function ensureWidget() {
   if (widgetReady) return;
@@ -162,8 +197,34 @@ async function ensureWidget() {
       touch-action: none;
     }
 
+    .bubble.snapping {
+      transition: left 200ms ease, top 200ms ease;
+    }
+
     .bubble:active {
       cursor: grabbing;
+    }
+
+    .badge {
+      position: absolute;
+      top: -4px;
+      right: -4px;
+      min-width: 20px;
+      height: 20px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: #2563eb;
+      border: 2px solid #fff;
+      color: #fff;
+      font-size: 11px;
+      line-height: 16px;
+      font-weight: 700;
+      text-align: center;
+      display: none;
+    }
+
+    .badge.visible {
+      display: block;
     }
 
     .panel {
@@ -214,17 +275,19 @@ async function ensureWidget() {
   bubbleButton.type = "button";
   bubbleButton.className = "bubble";
   bubbleButton.title = "Open AI Job Autofill";
-  bubbleButton.setAttribute("aria-label", "Open AI Job Autofill");
+  bubbleButton.setAttribute("aria-label", "Toggle AI Job Autofill panel");
+  bubbleButton.setAttribute("aria-expanded", "false");
   bubbleButton.textContent = "AI";
+
+  badgeCount = document.createElement("span");
+  badgeCount.className = "badge";
+  badgeCount.setAttribute("aria-hidden", "true");
+  bubbleButton.appendChild(badgeCount);
 
   widgetPanel = document.createElement("div");
   widgetPanel.className = "panel";
-
-  widgetFrame = document.createElement("iframe");
-  widgetFrame.className = "frame";
-  widgetFrame.src = WIDGET_IFRAME_URL;
-  widgetFrame.title = "AI Job Autofill";
-  widgetPanel.appendChild(widgetFrame);
+  widgetPanel.setAttribute("role", "dialog");
+  widgetPanel.setAttribute("aria-label", "AI Job Autofill");
 
   viewport.appendChild(bubbleButton);
   viewport.appendChild(widgetPanel);
@@ -237,6 +300,17 @@ async function ensureWidget() {
   setWidgetOpen(widgetState.isOpen, false);
 
   widgetReady = true;
+}
+
+function ensureFrame() {
+  if (!widgetPanel || frameRequested) return;
+
+  frameRequested = true;
+  widgetFrame = document.createElement("iframe");
+  widgetFrame.className = "frame";
+  widgetFrame.src = WIDGET_IFRAME_URL;
+  widgetFrame.title = "AI Job Autofill";
+  widgetPanel.appendChild(widgetFrame);
 }
 
 function bindWidgetEvents() {
@@ -259,6 +333,7 @@ function bindWidgetEvents() {
     originY = widgetState.y;
     dragged = false;
 
+    bubbleButton?.classList.remove("snapping");
     bubbleButton?.setPointerCapture(pointerId);
     event.preventDefault();
   });
@@ -287,6 +362,7 @@ function bindWidgetEvents() {
     pointerId = null;
 
     if (dragged) {
+      snapBubbleToNearestEdge();
       await saveWidgetState();
       return;
     }
@@ -301,6 +377,7 @@ function bindWidgetEvents() {
     pointerId = null;
 
     if (dragged) {
+      snapBubbleToNearestEdge();
       await saveWidgetState();
     }
   });
@@ -311,6 +388,21 @@ function bindWidgetEvents() {
     event.preventDefault();
     setWidgetOpen(!(widgetState?.isOpen ?? false));
   });
+}
+
+function snapBubbleToNearestEdge() {
+  if (!widgetState) return;
+
+  const maxX = window.innerWidth - WIDGET_BUBBLE_SIZE - WIDGET_MARGIN;
+  const snappedX = widgetState.x < maxX / 2 ? WIDGET_MARGIN : maxX;
+  const clamped = clampWidgetPosition(snappedX, widgetState.y);
+
+  widgetState = { ...widgetState, ...clamped };
+  bubbleButton?.classList.add("snapping");
+  applyWidgetPosition();
+  window.setTimeout(() => {
+    bubbleButton?.classList.remove("snapping");
+  }, 240);
 }
 
 function clampWidgetPosition(x: number, y: number) {
@@ -326,11 +418,8 @@ function clampWidgetPosition(x: number, y: number) {
 function applyWidgetPosition() {
   if (!widgetState || !bubbleButton || !widgetPanel) return;
 
-  const bubbleLeft = `${widgetState.x}px`;
-  const bubbleTop = `${widgetState.y}px`;
-
-  bubbleButton.style.left = bubbleLeft;
-  bubbleButton.style.top = bubbleTop;
+  bubbleButton.style.left = `${widgetState.x}px`;
+  bubbleButton.style.top = `${widgetState.y}px`;
 
   const viewportWidth = window.innerWidth;
   const viewportHeight = window.innerHeight;
@@ -352,6 +441,10 @@ function applyWidgetPosition() {
           Math.max(WIDGET_MARGIN, viewportHeight - panelHeight - WIDGET_MARGIN),
         );
 
+  const originX = widgetState.x > viewportWidth / 2 ? "right" : "left";
+  const originY = widgetState.y > viewportHeight / 2 ? "bottom" : "top";
+  widgetPanel.style.transformOrigin = `${originX} ${originY}`;
+
   widgetPanel.style.left = `${alignedLeft}px`;
   widgetPanel.style.top = `${alignedTop}px`;
 }
@@ -361,10 +454,22 @@ function setWidgetOpen(nextOpen: boolean, persist = true) {
 
   widgetState = { ...widgetState, isOpen: nextOpen };
   widgetPanel.classList.toggle("open", nextOpen);
+  bubbleButton?.setAttribute("aria-expanded", String(nextOpen));
+
+  if (nextOpen) {
+    ensureFrame();
+  }
 
   if (persist) {
     void saveWidgetState();
   }
+}
+
+function updateBadge(count: number) {
+  if (!badgeCount) return;
+
+  badgeCount.textContent = count > 99 ? "99+" : String(count);
+  badgeCount.classList.toggle("visible", count > 0);
 }
 
 function loadWidgetState(): Promise<WidgetState> {
@@ -405,7 +510,6 @@ function extractJobDescription() {
     "#job-description",
     ".job-description",
     "[class*='job-description']",
-    "[class*='description']",
     "#description",
     "article",
     "main",
@@ -436,109 +540,201 @@ function extractJobDescription() {
   return document.body.innerText.substring(0, 10000);
 }
 
+function isVisibleFormField(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+) {
+  const style = window.getComputedStyle(el);
+
+  return (
+    style.display !== "none" &&
+    style.visibility !== "hidden" &&
+    !el.disabled &&
+    !el.hasAttribute("readonly") &&
+    el.type !== "hidden" &&
+    el.type !== "submit" &&
+    el.type !== "button" &&
+    el.type !== "image" &&
+    el.type !== "file" &&
+    !el.closest('[aria-hidden="true"]') &&
+    !el.closest(`#${WIDGET_HOST_ID}`)
+  );
+}
+
 function scanFields(): FieldDescriptor[] {
   const inputElements = Array.from(
     document.querySelectorAll("input, textarea, select"),
   ) as (HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement)[];
 
+  const seenRadioGroups = new Set<string>();
+
   return inputElements
-    .filter((el) => {
-      const style = window.getComputedStyle(el);
-      return (
-        style.display !== "none" &&
-        style.visibility !== "hidden" &&
-        !el.disabled &&
-        !el.hasAttribute("readonly") &&
-        el.type !== "hidden" &&
-        el.type !== "submit" &&
-        el.type !== "button"
-      );
-    })
-    .map((el) => {
-      let label = "";
-
-      // 1. Associated label
-      if (el.id) {
-        const labelEl = document.querySelector(`label[for="${el.id}"]`);
-        if (labelEl) label = labelEl.textContent?.trim() || "";
+    .filter(isVisibleFormField)
+    .flatMap((el) => {
+      if (el instanceof HTMLInputElement && el.type === "radio") {
+        if (!el.name || seenRadioGroups.has(el.name)) return [];
+        seenRadioGroups.add(el.name);
+        return [describeRadioGroup(el)];
       }
 
-      // 2. Parent label
-      if (!label) {
-        const parentLabel = el.closest("label");
-        if (parentLabel) label = parentLabel.textContent?.trim() || "";
-      }
-
-      // 3. Aria-labelledby
-      if (!label && el.getAttribute("aria-labelledby")) {
-        const labeledBy = el.getAttribute("aria-labelledby");
-        if (labeledBy) {
-          label = labeledBy
-            .split(/\s+/)
-            .map((id) => document.getElementById(id)?.textContent?.trim() || "")
-            .filter(Boolean)
-            .join(" ");
-        }
-      }
-
-      // 4. Aria-label / Placeholder / Name
-      if (!label) {
-        label =
-          el.getAttribute("aria-label") ||
-          ("placeholder" in el ? (el as HTMLInputElement).placeholder : "") ||
-          el.name ||
-          "";
-      }
-
-      // 5. Container Text (Heuristic)
-      if (!label && el.parentElement) {
-        const container = el.closest("div, section");
-        if (container) {
-          label = (container as HTMLElement).innerText.split("\n")[0].trim();
-        }
-      }
-
-      const fieldId =
-        el.id ||
-        el.name ||
-        el.dataset[WIDGET_DATASET_KEY] ||
-        `field-${crypto.randomUUID()}`;
-
-      const options =
-        el instanceof HTMLSelectElement
-          ? Array.from(el.options)
-              .map((option) => ({
-                value: option.value,
-                text: option.textContent?.trim() || "",
-              }))
-              .filter((option) => option.value || option.text)
-          : undefined;
-
-      const context = collectFieldContext(el);
-      const group = collectFieldGroup(el, label);
-      const componentKind = detectComponentKind(el);
-      const riskLevel = inferRiskLevel(label, context, el.type);
-
-      if (!el.id && !el.name) {
-        el.dataset[WIDGET_DATASET_KEY] = fieldId;
-      }
-
-      return {
-        id: fieldId,
-        tagName: el.tagName,
-        type: el.type,
-        name: el.name,
-        placeholder:
-          "placeholder" in el ? (el as HTMLInputElement).placeholder : "",
-        label,
-        required: el.required || el.getAttribute("aria-required") === "true",
-        options,
-        context,
-        group,
-        componentKind,
-        riskLevel,
-      };
+      return [describeField(el)];
     });
+}
+
+function describeField(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+): FieldDescriptor {
+  const label = resolveFieldLabel(el);
+  const fieldId =
+    el.id ||
+    el.name ||
+    el.dataset[WIDGET_DATASET_KEY] ||
+    `field-${crypto.randomUUID()}`;
+
+  if (!el.id && !el.name) {
+    el.dataset[WIDGET_DATASET_KEY] = fieldId;
+  }
+
+  return {
+    id: fieldId,
+    tagName: el.tagName,
+    type: el.type,
+    name: el.name,
+    placeholder: "placeholder" in el ? (el as HTMLInputElement).placeholder : "",
+    label,
+    required: el.required || el.getAttribute("aria-required") === "true",
+    options:
+      el instanceof HTMLSelectElement
+        ? Array.from(el.options)
+            .map((option) => ({
+              value: option.value,
+              text: option.textContent?.trim() || "",
+            }))
+            .filter((option) => option.value || option.text)
+        : undefined,
+    context: collectFieldContext(el),
+    group: collectFieldGroup(el, label),
+    componentKind: detectComponentKind(el),
+    riskLevel: inferRiskLevel(label, collectFieldContext(el), el.type),
+  };
+}
+
+function describeRadioGroup(firstRadio: HTMLInputElement): FieldDescriptor {
+  const radios = Array.from(
+    document.querySelectorAll(
+      `input[type="radio"][name="${cssEscape(firstRadio.name)}"]`,
+    ),
+  ) as HTMLInputElement[];
+
+  const options = radios.map((radio) => ({
+    value: radio.value,
+    text: getControlLabel(radio) || radio.value,
+  }));
+
+  const label =
+    firstRadio.closest("fieldset")?.querySelector("legend")?.textContent?.trim() ||
+    firstRadio.getAttribute("aria-label") ||
+    labelledTextFor(firstRadio) ||
+    containerHeuristicLabel(firstRadio);
+
+  const fieldId = firstRadio.name;
+  const context = collectFieldContext(firstRadio);
+  const group = collectFieldGroup(firstRadio, label);
+
+  return {
+    id: fieldId,
+    tagName: "INPUT",
+    type: "radio",
+    name: firstRadio.name,
+    placeholder: "",
+    label,
+    required: radios.some(
+      (radio) =>
+        radio.required || radio.getAttribute("aria-required") === "true",
+    ),
+    options,
+    context,
+    group,
+    componentKind: "radio-group",
+    riskLevel: inferRiskLevel(label, context, "radio"),
+  };
+}
+
+function cssEscape(value: string) {
+  if (typeof CSS !== "undefined" && CSS.escape) return CSS.escape(value);
+  return value.replace(/["\\]/g, "\\$&");
+}
+
+function labelledTextFor(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+) {
+  if (!el.id) return "";
+
+  const labelEl = document.querySelector(`label[for="${cssEscape(el.id)}"]`);
+  return labelEl?.textContent?.trim() || "";
+}
+
+function containerHeuristicLabel(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+) {
+  if (!el.parentElement) return "";
+
+  const container = el.closest("div, section, li");
+  if (!container) return "";
+
+  return ((container as HTMLElement).innerText || "").split("\n")[0].trim();
+}
+
+function getControlLabel(el: HTMLInputElement) {
+  return (
+    el.getAttribute("aria-label") ||
+    labelledTextFor(el) ||
+    el.closest("label")?.textContent?.trim() ||
+    ""
+  );
+}
+
+function resolveFieldLabel(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+) {
+  // 1. Associated label
+  let label = labelledTextFor(el);
+
+  // 2. Parent label
+  if (!label) {
+    label = el.closest("label")?.textContent?.trim() || "";
+  }
+
+  // 3. Aria-labelledby
+  if (!label && el.getAttribute("aria-labelledby")) {
+    const labeledBy = el.getAttribute("aria-labelledby");
+    if (labeledBy) {
+      label = labelledByIds(labeledBy);
+    }
+  }
+
+  // 4. Aria-label / Placeholder / Name
+  if (!label) {
+    label =
+      el.getAttribute("aria-label") ||
+      ("placeholder" in el ? (el as HTMLInputElement).placeholder : "") ||
+      el.name ||
+      "";
+  }
+
+  // 5. Container Text (Heuristic)
+  if (!label) {
+    label = containerHeuristicLabel(el);
+  }
+
+  return label;
+}
+
+function labelledByIds(ids: string) {
+  return ids
+    .split(/\s+/)
+    .map((id) => document.getElementById(id)?.textContent?.trim() || "")
+    .filter(Boolean)
+    .join(" ");
 }
 
 /**
@@ -546,35 +742,22 @@ function scanFields(): FieldDescriptor[] {
  * by using the native prototype setters and firing appropriate events.
  */
 function setFieldValue(fieldId: string, value: string) {
-  const el =
-    (document.getElementById(fieldId) as
-      | HTMLInputElement
-      | HTMLTextAreaElement
-      | HTMLSelectElement
-      | null) ||
-    (document.querySelector(`[name="${fieldId}"]`) as
-      | HTMLInputElement
-      | HTMLTextAreaElement
-      | HTMLSelectElement
-      | null) ||
-    (document.querySelector(
-      `[data-${camelToKebabCase(WIDGET_DATASET_KEY)}="${fieldId}"]`,
-    ) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null);
-
+  const el = resolveFieldElement(fieldId);
   if (!el) return false;
 
-  // Handle Checkboxes/Radios
-  if (el.type === "checkbox" || el.type === "radio") {
+  if (el instanceof HTMLInputElement && el.type === "radio") {
+    return applyRadioValue(el, value);
+  }
+
+  if (el.type === "checkbox") {
+    const shouldBeChecked = ["true", "yes", "sim", "1"].includes(value.toLowerCase());
     if (!(el instanceof HTMLInputElement)) return false;
 
-    const shouldBeChecked =
-      value === "true" || value === "yes" || value === "Sim";
     if (el.checked !== shouldBeChecked) {
       el.click(); // Better for triggering framework listeners
       el.checked = shouldBeChecked;
     }
   } else {
-    // Handle Text/Select/Textarea
     // Attempt to bypass React/Vue value setters which often block simple el.value = x
     const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
       window.HTMLInputElement.prototype,
@@ -607,6 +790,110 @@ function setFieldValue(fieldId: string, value: string) {
   return true;
 }
 
+function applyRadioValue(anyRadioInGroup: HTMLInputElement, value: string) {
+  const radios = Array.from(
+    document.querySelectorAll(
+      `input[type="radio"][name="${cssEscape(anyRadioInGroup.name)}"]`,
+    ),
+  ) as HTMLInputElement[];
+
+  if (!radios.length) return false;
+
+  const desired = value.trim().toLowerCase();
+  let target = radios.find(
+    (radio) => (radio.value || "").trim().toLowerCase() === desired,
+  );
+
+  if (!target) {
+    target = radios.find(
+      (radio) => getControlLabel(radio).trim().toLowerCase() === desired,
+    );
+  }
+
+  if (!target) {
+    const truthyMarkers = ["true", "yes", "sim", "y", "1"];
+    const falsyMarkers = ["false", "no", "nao", "não", "0"];
+    const wantedPolarity = truthyMarkers.includes(desired)
+      ? "truthy"
+      : falsyMarkers.includes(desired)
+        ? "falsy"
+        : null;
+
+    if (wantedPolarity) {
+      target = radios.find((radio) => {
+        const tokens = `${(radio.value || "").trim().toLowerCase()} ${getControlLabel(radio).trim().toLowerCase()}`
+          .split(/[\s|]+/)
+          .filter(Boolean);
+        return wantedPolarity === "truthy"
+          ? truthyMarkers.some((marker) => tokens.includes(marker))
+          : falsyMarkers.some((marker) => tokens.includes(marker));
+      });
+    }
+  }
+
+  if (!target) return false;
+
+  if (!target.checked) {
+    target.click();
+  }
+  target.checked = true;
+  target.dispatchEvent(new Event("input", { bubbles: true }));
+  target.dispatchEvent(new Event("change", { bubbles: true }));
+
+  return true;
+}
+
+function resolveFieldElement(
+  fieldId: string,
+): HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null {
+  return (
+    (document.getElementById(fieldId) as
+      | HTMLInputElement
+      | HTMLTextAreaElement
+      | HTMLSelectElement
+      | null) ||
+    (document.querySelector(`[name="${cssEscape(fieldId)}"]`) as
+      | HTMLInputElement
+      | HTMLTextAreaElement
+      | HTMLSelectElement
+      | null) ||
+    (document.querySelector(
+      `[data-${camelToKebabCase(WIDGET_DATASET_KEY)}="${fieldId}"]`,
+    ) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null)
+  );
+}
+
+function highlightField(fieldId: string) {
+  const el = resolveFieldElement(fieldId);
+  if (!(el instanceof HTMLElement)) return false;
+
+  clearHighlight();
+
+  highlightedElement = el;
+  const previousOutline = el.style.outline;
+  const previousOutlineOffset = el.style.outlineOffset;
+
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  el.style.outline = "2px solid #2563eb";
+  el.style.outlineOffset = "2px";
+
+  highlightTimer = window.setTimeout(() => {
+    clearHighlight(previousOutline, previousOutlineOffset);
+  }, 1800);
+
+  return true;
+}
+
+function clearHighlight(previousOutline?: string, previousOutlineOffset?: string) {
+  window.clearTimeout(highlightTimer);
+
+  if (highlightedElement) {
+    highlightedElement.style.outline = previousOutline ?? "";
+    highlightedElement.style.outlineOffset = previousOutlineOffset ?? "";
+    highlightedElement = null;
+  }
+}
+
 function camelToKebabCase(value: string) {
   return value.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
 }
@@ -615,25 +902,24 @@ function collectFieldContext(
   el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
 ) {
   const contextCandidates = [
-    el.getAttribute("aria-describedby"),
+    describedByText(el),
     el.closest("fieldset")?.textContent,
     el.closest("form")?.querySelector("h1, h2, h3")?.textContent,
     el.parentElement?.textContent,
   ]
-    .flatMap((value) => {
-      if (!value) return [];
-
-      if (value.includes(" ")) {
-        return [value];
-      }
-
-      const describedBy = document.getElementById(value)?.textContent;
-      return describedBy ? [describedBy] : [];
-    })
-    .map((value) => value.replace(/\s+/g, " ").trim())
+    .map((value) => (value ? value.replace(/\s+/g, " ").trim() : ""))
     .filter(Boolean);
 
   return Array.from(new Set(contextCandidates)).join(" | ").slice(0, 500);
+}
+
+function describedByText(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+) {
+  const describedBy = el.getAttribute("aria-describedby");
+  if (!describedBy) return "";
+
+  return labelledByIds(describedBy);
 }
 
 function collectFieldGroup(
@@ -657,7 +943,6 @@ function detectComponentKind(
   if (el.getAttribute("role") === "combobox") return "combobox";
   if (el.type === "checkbox") return "checkbox";
   if (el.type === "radio") return "radio";
-  if (el.type === "file") return "file";
   return "text-input";
 }
 
@@ -681,19 +966,29 @@ function inferRiskLevel(label: string, context: string, fieldType: string) {
 
 function detectATSProvider() {
   const host = window.location.hostname.toLowerCase();
-  const bodyHtml = document.body.innerHTML.toLowerCase();
 
-  if (host.includes("greenhouse") || bodyHtml.includes("greenhouse.io")) {
-    return "greenhouse";
-  }
-  if (host.includes("lever.co") || bodyHtml.includes("lever")) {
-    return "lever";
-  }
-  if (host.includes("myworkdayjobs") || bodyHtml.includes("workday")) {
+  const has = (selector: string) => {
+    try {
+      return Boolean(document.querySelector(selector));
+    } catch {
+      return false;
+    }
+  };
+
+  if (host.includes("myworkdayjobs") || host.includes("workday")) {
     return "workday";
   }
-  if (host.includes("ashby") || bodyHtml.includes("ashbyhq")) {
+  if (host.includes("greenhouse") || has("iframe[src*='boards.greenhouse.io'], #application")) {
+    return "greenhouse";
+  }
+  if (host.includes("lever.co") || has("#apply-form, .lever-job-posting, .posting")) {
+    return "lever";
+  }
+  if (host.includes("ashby") || has("iframe[src*='ashbyhq.com'], [class*='ashby']")) {
     return "ashby";
+  }
+  if (has("[data-automation-id]")) {
+    return "workday";
   }
 
   return "generic";

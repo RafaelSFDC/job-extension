@@ -63,6 +63,8 @@ type SuggestionCategory =
   | "short"
   | "cover-letter";
 
+const AI_REQUEST_TIMEOUT_MS = 60_000;
+
 chrome.action.onClicked.addListener((tab) => {
   if (!tab.id) return;
 
@@ -109,7 +111,7 @@ async function handleFillForm(payload?: FillFormPayload): Promise<FillFormRespon
     const unresolvedFields = fields.filter((field) => !suggestedIds.has(field.id));
 
     const aiSuggestions =
-      unresolvedFields.length === 0
+      unresolvedFields.length === 0 || !settings.apiKey.trim()
         ? []
         : await buildAISuggestions(
             unresolvedFields,
@@ -126,10 +128,10 @@ async function handleFillForm(payload?: FillFormPayload): Promise<FillFormRespon
     const suggestions = [...ruleSuggestions, ...aiSuggestions].sort(sortSuggestions);
     return { success: true, suggestions };
   } catch (error) {
-    console.error("Gemini API Error:", error);
+    console.error("Autofill error:", error);
     return {
       success: false,
-      error: error instanceof Error ? error.message : "Unknown Gemini error",
+      error: error instanceof Error ? error.message : "Unknown autofill error",
     };
   }
 }
@@ -143,6 +145,10 @@ async function buildAISuggestions(
   const genAI = new GoogleGenerativeAI(settings.apiKey);
   const model = genAI.getGenerativeModel({
     model: settings.model || DEFAULT_MODEL,
+    generationConfig: {
+      temperature: 0.2,
+      responseMimeType: "application/json",
+    },
   });
 
   const categories = new Map<SuggestionCategory, FieldDescriptor[]>();
@@ -151,64 +157,123 @@ async function buildAISuggestions(
     categories.set(category, [...(categories.get(category) ?? []), field]);
   }
 
-  const suggestions: FillSuggestion[] = [];
-
-  for (const [category, categoryFields] of categories.entries()) {
-    const prompt = buildCategoryPrompt(category, categoryFields, {
-      profile,
-      jobDescription,
-      pageTitle,
-      siteUrl,
-      ats,
-      customPrompt: settings.customPrompt,
-    });
-
-    const result = await model.generateContent(prompt);
-    const response = await result.response;
-    const text = response.text().trim();
-    const jsonMatch = text.match(/\[[\s\S]*\]|\{[\s\S]*\}/);
-
-    if (!jsonMatch) {
-      continue;
-    }
-
-    const parsed = JSON.parse(jsonMatch[0]) as
-      | Array<Record<string, unknown>>
-      | Record<string, unknown>;
-
-    const normalized = Array.isArray(parsed)
-      ? parsed
-      : Object.entries(parsed).map(([fieldId, value]) => ({
-          fieldId,
-          value,
-        }));
-
-    for (const item of normalized) {
-      const itemRecord = item as Record<string, unknown>;
-      const fieldId = typeof item.fieldId === "string" ? item.fieldId : "";
-      const field = categoryFields.find((candidate) => candidate.id === fieldId);
-      if (!field) continue;
-
-      const value = typeof item.value === "string" ? item.value : String(item.value ?? "");
-      if (!value.trim()) continue;
-
-      suggestions.push({
-        fieldId: field.id,
-        label: field.label || field.placeholder || field.name || "Untitled field",
-        value,
-        source: "ai",
-        confidence: inferAIConfidence(field, category),
-        reason:
-          typeof itemRecord.reason === "string"
-            ? itemRecord.reason
-            : `Generated from ${category} prompt using profile, resume and job context.`,
-        needsReview: true,
-        riskLevel: field.riskLevel,
+  const settledResults = await Promise.allSettled(
+    Array.from(categories.entries()).map(async ([category, categoryFields]) => {
+      const prompt = buildCategoryPrompt(category, categoryFields, {
+        profile,
+        jobDescription,
+        pageTitle,
+        siteUrl,
+        ats,
+        customPrompt: settings.customPrompt,
       });
+
+      const rawItems = await requestCategoryItems(model, prompt);
+
+      return rawItems.flatMap((item) => {
+        const fieldId = typeof item.fieldId === "string" ? item.fieldId : "";
+        const field = categoryFields.find((candidate) => candidate.id === fieldId);
+        if (!field) return [];
+
+        const value = typeof item.value === "string" ? item.value : String(item.value ?? "");
+        if (!value.trim()) return [];
+
+        const suggestion: FillSuggestion = {
+          fieldId: field.id,
+          label: field.label || field.placeholder || field.name || "Untitled field",
+          value,
+          source: "ai",
+          confidence: inferAIConfidence(field, category),
+          reason:
+            typeof item.reason === "string" && item.reason.trim()
+              ? item.reason
+              : `Generated from ${category} prompt using profile, resume and job context.`,
+          needsReview: true,
+          riskLevel: field.riskLevel,
+        };
+        return [suggestion];
+      });
+    }),
+  );
+
+  const suggestions: FillSuggestion[] = [];
+  for (const result of settledResults) {
+    if (result.status === "fulfilled") {
+      suggestions.push(...result.value);
+    } else {
+      console.warn("AI category failed, continuing without it:", result.reason);
     }
   }
 
   return suggestions;
+}
+
+async function requestCategoryItems(
+  model: ReturnType<GoogleGenerativeAI["getGenerativeModel"]>,
+  prompt: string,
+): Promise<Array<Record<string, unknown>>> {
+  const result = await withTimeout(
+    model.generateContent(prompt),
+    AI_REQUEST_TIMEOUT_MS,
+    "Gemini request timed out.",
+  );
+  const response = await result.response;
+  return parseItemsFromText(response.text());
+}
+
+function parseItemsFromText(rawText: string): Array<Record<string, unknown>> {
+  const candidates = [rawText.trim(), rawText.match(/\[[\s\S]*\]|\{[\s\S]*\}/)?.[0] ?? ""];
+  const normalizedValue = (value: unknown): string =>
+    typeof value === "string" ? value : String(value ?? "");
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (item): item is Record<string, unknown> =>
+            Boolean(item) && typeof item === "object",
+        );
+      }
+
+      if (parsed && typeof parsed === "object") {
+        const record = parsed as Record<string, unknown>;
+        if (Array.isArray(record.suggestions)) {
+          return record.suggestions.filter(
+            (item): item is Record<string, unknown> =>
+              Boolean(item) && typeof item === "object",
+          );
+        }
+        return Object.entries(record).map(([fieldId, value]) => ({
+          fieldId,
+          value: normalizedValue(value),
+        }));
+      }
+    } catch {
+      // Try the next candidate.
+    }
+  }
+
+  return [];
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 function buildRuleSuggestions(
@@ -262,102 +327,113 @@ function resolveRuleValue(
   reason: string;
 } {
   const fieldText = normalizeFieldText(
-    [field.label, field.placeholder, field.context, field.group, field.type].join(" "),
+    [field.label, field.placeholder, field.context, field.group].join(" "),
   );
 
-  if (includesAny(fieldText, ["full name", "your name", "candidate name"])) {
-    return makeProfileRule("fullName", structuredProfile.fullName, "Matched full name field.");
+  // Input types are definitive evidence - check them before label heuristics.
+  if (field.type === "email") {
+    return makeProfileRule("email", structuredProfile.email, "Matched by input type=email.");
   }
-  if (includesAny(fieldText, ["first name", "given name"])) {
+  if (field.type === "tel") {
+    return makeProfileRule("phone", structuredProfile.phone, "Matched by input type=tel.");
+  }
+  if (field.type === "url" && matchesAny(fieldText, ["linkedin"])) {
+    return makeProfileRule("linkedin", structuredProfile.linkedin, "Matched LinkedIn URL field.");
+  }
+
+  if (matchesAny(fieldText, ["first name", "given name", "forename"])) {
     return makeStaticRule(
       extractNamePart(structuredProfile.fullName, "first"),
       "Derived first name from full name.",
     );
   }
-  if (includesAny(fieldText, ["last name", "family name", "surname"])) {
+  if (matchesAny(fieldText, ["last name", "family name", "surname"])) {
     return makeStaticRule(
       extractNamePart(structuredProfile.fullName, "last"),
       "Derived last name from full name.",
     );
   }
-  if (includesAny(fieldText, ["email", "e-mail"])) {
+  if (matchesAny(fieldText, ["full name", "your name", "candidate name", "complete name"])) {
+    return makeProfileRule("fullName", structuredProfile.fullName, "Matched full name field.");
+  }
+  if (matchesAny(fieldText, ["email", "e-mail"])) {
     return makeProfileRule("email", structuredProfile.email, "Matched email field.");
   }
-  if (includesAny(fieldText, ["phone", "mobile", "cell"])) {
+  if (matchesAny(fieldText, ["phone", "mobile", "cell phone", "telephone"])) {
     return makeProfileRule("phone", structuredProfile.phone, "Matched phone field.");
   }
-  if (includesAny(fieldText, ["linkedin"])) {
+  if (matchesAny(fieldText, ["linkedin"])) {
     return makeProfileRule("linkedin", structuredProfile.linkedin, "Matched LinkedIn field.");
   }
-  if (includesAny(fieldText, ["github"])) {
+  if (matchesAny(fieldText, ["github", "git hub"])) {
     return makeProfileRule("github", structuredProfile.github, "Matched GitHub field.");
   }
-  if (includesAny(fieldText, ["portfolio", "website", "personal site"])) {
+  if (matchesAny(fieldText, ["portfolio", "website", "personal site", "personal url"])) {
     return makeProfileRule(
       "portfolio",
       structuredProfile.portfolio,
       "Matched portfolio field.",
     );
   }
-  if (includesAny(fieldText, ["current role", "current title", "job title"])) {
+  if (matchesAny(fieldText, ["current role", "current title", "current position", "job title"])) {
     return makeProfileRule(
       "currentRole",
       structuredProfile.currentRole,
       "Matched current role field.",
     );
   }
-  if (includesAny(fieldText, ["years of experience", "years experience"])) {
+  if (matchesAny(fieldText, ["years of experience", "years experience", "years xp"])) {
     return makeProfileRule(
       "yearsOfExperience",
       structuredProfile.yearsOfExperience,
       "Matched years of experience field.",
     );
   }
-  if (includesAny(fieldText, ["salary expectation", "salary expected", "desired salary"])) {
+  if (matchesAny(fieldText, ["salary expectation", "salary expected", "desired salary", "salary range", "salary requirement"])) {
     return makeProfileRule(
       "salaryExpectation",
       structuredProfile.salaryExpectation,
       "Matched salary expectation field.",
     );
   }
-  if (includesAny(fieldText, ["notice period"])) {
+  if (matchesAny(fieldText, ["notice period"])) {
     return makeProfileRule(
       "noticePeriod",
       structuredProfile.noticePeriod,
       "Matched notice period field.",
     );
   }
-  if (includesAny(fieldText, ["highest degree", "degree"])) {
+  if (matchesAny(fieldText, ["highest degree", "degree", "education level"])) {
     return makeProfileRule(
       "highestDegree",
       structuredProfile.highestDegree,
       "Matched degree field.",
     );
   }
-  if (includesAny(fieldText, ["university", "college", "school"])) {
+  if (matchesAny(fieldText, ["university", "college", "school", "institution"])) {
     return makeProfileRule(
       "university",
       structuredProfile.university,
       "Matched university field.",
     );
   }
-  if (includesAny(fieldText, ["english level", "english proficiency"])) {
+  if (matchesAny(fieldText, ["english level", "english proficiency", "english fluency"])) {
     return makeProfileRule(
       "englishLevel",
       structuredProfile.englishLevel,
       "Matched English proficiency field.",
     );
   }
-  if (includesAny(fieldText, ["city"])) {
+  if (matchesAny(fieldText, ["city", "town"])) {
     return makeProfileRule("city", structuredProfile.city, "Matched city field.");
   }
-  if (includesAny(fieldText, ["state", "province", "region"])) {
+  if (matchesAny(fieldText, ["state", "province", "region"])) {
     return makeProfileRule("state", structuredProfile.state, "Matched state field.");
   }
-  if (includesAny(fieldText, ["country"])) {
+  if (matchesAny(fieldText, ["country"])) {
     return makeProfileRule("country", structuredProfile.country, "Matched country field.");
   }
-  if (includesAny(fieldText, ["zip", "postal code"])) {
+  if (matchesAny(fieldText, ["zip code", "zipcode", "postal code", "cep"])) {
     return makeProfileRule("zipCode", structuredProfile.zipCode, "Matched postal code field.");
   }
 
@@ -391,29 +467,50 @@ function makeStaticRule(value: string, reason: string) {
   };
 }
 
+const phraseRegexCache = new Map<string, RegExp>();
+
+/**
+ * Whole-word / whole-phrase matching. Prevents false positives such as
+ * "capacity" matching "city" or "statement" matching "state".
+ */
+function matchesPhrase(haystack: string, phrase: string) {
+  let regex = phraseRegexCache.get(phrase);
+  if (!regex) {
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    regex = new RegExp(`(^|[^a-z0-9])${escaped}(s|es)?([^a-z0-9]|$)`);
+    phraseRegexCache.set(phrase, regex);
+  }
+  return regex.test(haystack);
+}
+
+function matchesAny(text: string, phrases: string[]) {
+  return phrases.some((phrase) => matchesPhrase(text, phrase));
+}
+
 function categorizeField(field: FieldDescriptor): SuggestionCategory {
   const text = normalizeFieldText(
-    [field.label, field.placeholder, field.context, field.group, field.type].join(" "),
+    [field.label, field.placeholder, field.context, field.group].join(" "),
   );
 
-  if (includesAny(text, ["cover letter", "motivation", "why do you want", "why are you"])) {
+  if (matchesAny(text, ["cover letter", "motivation", "why do you want", "why are you", "why this"])) {
     return "cover-letter";
   }
   if (
-    includesAny(text, [
+    matchesAny(text, [
       "experience",
       "salary",
       "education",
-      "role",
       "degree",
       "project",
       "stack",
-      "skills",
+      "skill",
+      "notice",
+      "role",
     ])
   ) {
     return "professional";
   }
-  if (includesAny(text, ["name", "email", "phone", "linkedin", "github", "portfolio"])) {
+  if (matchesAny(text, ["name", "email", "phone", "linkedin", "github", "portfolio", "website"])) {
     return "identity";
   }
   return "short";
@@ -432,6 +529,7 @@ function buildCategoryPrompt(
   },
 ) {
   const systemInstruction = getSystemInstruction(category);
+  const resumeLimit = category === "identity" || category === "professional" ? 4000 : 14000;
 
   return `
     ${systemInstruction}
@@ -442,7 +540,7 @@ function buildCategoryPrompt(
 
     Candidate raw sources:
     Resume:
-    ${input.profile.rawSources.resume}
+    ${input.profile.rawSources.resume.slice(0, resumeLimit)}
 
     LinkedIn: ${input.profile.rawSources.linkedin || "N/A"}
     GitHub: ${input.profile.rawSources.github || "N/A"}
@@ -450,13 +548,13 @@ function buildCategoryPrompt(
     Notes: ${input.profile.rawSources.notes || "N/A"}
 
     Structured profile:
-    ${JSON.stringify(input.profile.structuredProfile, null, 2)}
+    ${JSON.stringify(input.profile.structuredProfile)}
 
     Locked manual fields:
-    ${JSON.stringify(input.profile.lockedFields, null, 2)}
+    ${JSON.stringify(input.profile.lockedFields)}
 
     Job description:
-    ${input.jobDescription}
+    ${input.jobDescription.slice(0, category === "cover-letter" ? 12000 : 4000)}
 
     Fields:
     ${JSON.stringify(
@@ -465,29 +563,21 @@ function buildCategoryPrompt(
         label: field.label,
         placeholder: field.placeholder,
         type: field.type,
-        context: field.context,
-        group: field.group,
         componentKind: field.componentKind,
-        riskLevel: field.riskLevel,
         required: field.required,
+        group: field.group,
         options: field.options ?? [],
       })),
-      null,
-      2,
     )}
 
     Output format:
     Return ONLY a JSON array.
     Each item must be:
-    {
-      "fieldId": "string",
-      "value": "string",
-      "reason": "short reason"
-    }
+    {"fieldId": "string", "value": "string", "reason": "short reason"}
 
     Rules:
     1. Never invent factual personal data if not present in the profile or raw sources.
-    2. Respect select options when provided.
+    2. Respect select/radio options when provided: use one exact option value.
     3. Keep single-line fields concise.
     4. Leave unknown values as empty string.
     5. Do not include markdown.
@@ -509,9 +599,9 @@ function getSystemInstruction(category: SuggestionCategory) {
 }
 
 function inferAIConfidence(field: FieldDescriptor, category: SuggestionCategory) {
-  if (field.riskLevel === "high") return "low" as const;
-  if (category === "cover-letter") return "medium" as const;
-  return "medium" as const;
+  if (field.riskLevel === "high") return "low";
+  if (category === "cover-letter") return "medium";
+  return "medium";
 }
 
 function sortSuggestions(a: FillSuggestion, b: FillSuggestion) {
@@ -533,10 +623,6 @@ function normalizeFieldText(value: string) {
   return value.toLowerCase().replace(/\s+/g, " ").trim();
 }
 
-function includesAny(text: string, candidates: string[]) {
-  return candidates.some((candidate) => text.includes(candidate));
-}
-
 function extractNamePart(fullName = "", part: "first" | "last") {
   const tokens = fullName.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return "";
@@ -547,7 +633,7 @@ function isBinaryField(fieldText: string, fieldType: string) {
   return (
     fieldType === "checkbox" ||
     fieldType === "radio" ||
-    includesAny(fieldText, [
+    matchesAny(fieldText, [
       "authorized to work",
       "require sponsorship",
       "need sponsorship",
@@ -555,6 +641,7 @@ function isBinaryField(fieldText: string, fieldType: string) {
       "work authorization",
       "visa sponsorship",
       "over 18",
+      "over eighteen",
       "terms",
       "privacy policy",
       "consent",
@@ -564,7 +651,7 @@ function isBinaryField(fieldText: string, fieldType: string) {
 
 function inferBinaryAnswer(fieldText: string) {
   if (
-    includesAny(fieldText, [
+    matchesAny(fieldText, [
       "require sponsorship",
       "need sponsorship",
       "visa sponsorship",
@@ -574,11 +661,12 @@ function inferBinaryAnswer(fieldText: string) {
   }
 
   if (
-    includesAny(fieldText, [
+    matchesAny(fieldText, [
       "authorized to work",
       "legally authorized",
       "work authorization",
       "over 18",
+      "over eighteen",
       "terms",
       "privacy policy",
       "consent",
@@ -594,18 +682,32 @@ function mapValueToFieldOption(field: FieldDescriptor, value: string) {
   if (!field.options?.length) return value;
 
   const normalizedValue = normalizeFieldText(value);
-  const matchedOption = field.options.find((option) => {
+  if (!normalizedValue) return value;
+
+  const exactOption = field.options.find((option) => {
     const optionValue = normalizeFieldText(option.value);
     const optionText = normalizeFieldText(option.text);
     return (
-      optionValue === normalizedValue ||
-      optionText === normalizedValue ||
-      optionText.includes(normalizedValue) ||
-      normalizedValue.includes(optionText)
+      (Boolean(optionValue) && optionValue === normalizedValue) ||
+      (Boolean(optionText) && optionText === normalizedValue)
+    );
+  });
+  if (exactOption) return exactOption.value || exactOption.text;
+
+  const fuzzyOption = field.options.find((option) => {
+    const optionValue = normalizeFieldText(option.value);
+    const optionText = normalizeFieldText(option.text);
+    return (
+      (Boolean(optionText) &&
+        optionText.length >= 4 &&
+        (optionText.includes(normalizedValue) || normalizedValue.includes(optionText))) ||
+      (Boolean(optionValue) &&
+        optionValue.length >= 4 &&
+        (optionValue.includes(normalizedValue) || normalizedValue.includes(optionValue)))
     );
   });
 
-  return matchedOption?.value || matchedOption?.text || value;
+  return fuzzyOption?.value || fuzzyOption?.text || value;
 }
 
 async function handleGenerateProfile(
@@ -624,6 +726,10 @@ async function handleGenerateProfile(
     const genAI = new GoogleGenerativeAI(settings.apiKey);
     const profileModel = genAI.getGenerativeModel({
       model: settings.model || DEFAULT_MODEL,
+      generationConfig: {
+        temperature: 0.2,
+        responseMimeType: "application/json",
+      },
     });
 
     const prompt = `
@@ -647,13 +753,13 @@ async function handleGenerateProfile(
       ${profile.rawSources.notes || "N/A"}
 
       Existing structured profile:
-      ${JSON.stringify(profile.structuredProfile, null, 2)}
+      ${JSON.stringify(profile.structuredProfile)}
 
       Locked manual fields:
-      ${JSON.stringify(profile.lockedFields, null, 2)}
+      ${JSON.stringify(profile.lockedFields)}
 
       Return ONLY a JSON object with these exact keys:
-      ${JSON.stringify(PROFILE_KEYS, null, 2)}
+      ${JSON.stringify(PROFILE_KEYS)}
 
       Rules:
       1. Output a JSON object whose keys are the same keys above.
@@ -666,7 +772,11 @@ async function handleGenerateProfile(
       ${settings.customPrompt ? `8. Additional user instructions:\n${settings.customPrompt}` : ""}
     `;
 
-    const result = await profileModel.generateContent(prompt);
+    const result = await withTimeout(
+      profileModel.generateContent(prompt),
+      AI_REQUEST_TIMEOUT_MS,
+      "Gemini request timed out.",
+    );
     const response = await result.response;
     const text = response.text().trim();
     const jsonMatch = text.match(/\{[\s\S]*\}/);
