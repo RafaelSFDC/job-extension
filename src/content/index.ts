@@ -1,4 +1,9 @@
-import { readCurrentValue, readRadioGroupValue } from "../lib/field-capture";
+import {
+  isCredentialField,
+  readCurrentValue,
+  readRadioGroupValue,
+} from "../lib/field-capture";
+import { inferRiskLevel } from "../lib/risk";
 
 const DEV_PORT = 5173;
 const WIDGET_STORAGE_KEY = "floatingWidgetState";
@@ -10,6 +15,10 @@ const WIDGET_PANEL_HEIGHT = 680;
 const WIDGET_MARGIN = 16;
 const WIDGET_GAP = 12;
 const LEARN_IDLE_MS = 8_000;
+
+// With all_frames the script runs in every frame; only the top frame owns the
+// widget and the learning loop.
+const isTopFrame = window.top === window;
 
 type LearnableAnswer = {
   label: string;
@@ -59,13 +68,39 @@ const WIDGET_IFRAME_URL =
 
 let widgetState: WidgetState | null = null;
 let widgetReady = false;
+let widgetInitPromise: Promise<void> | null = null;
+let widgetHost: HTMLDivElement | null = null;
 let frameRequested = false;
 let bubbleButton: HTMLButtonElement | null = null;
 let badgeCount: HTMLSpanElement | null = null;
 let widgetPanel: HTMLDivElement | null = null;
 let widgetFrame: HTMLIFrameElement | null = null;
 let highlightedElement: HTMLElement | null = null;
+let highlightedOutline = "";
+let highlightedOutlineOffset = "";
 let highlightTimer: number | undefined;
+
+let fieldTokenCounter = 0;
+
+/**
+ * Unique per scan, and safe in insecure contexts: `crypto.randomUUID` only
+ * exists on https pages, while `getRandomValues` exists everywhere.
+ */
+function createFieldToken() {
+  const cryptoObj = globalThis.crypto;
+
+  if (cryptoObj?.randomUUID) return cryptoObj.randomUUID();
+
+  if (cryptoObj?.getRandomValues) {
+    const bytes = cryptoObj.getRandomValues(new Uint8Array(8));
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
+      "",
+    );
+  }
+
+  fieldTokenCounter += 1;
+  return `${Date.now().toString(36)}-${fieldTokenCounter}`;
+}
 
 chrome.runtime.onMessage.addListener(
   (
@@ -73,48 +108,80 @@ chrome.runtime.onMessage.addListener(
     _sender: chrome.runtime.MessageSender,
     sendResponse: (response?: unknown) => void,
   ) => {
-    if (request.action === "SCAN_FOR_FIELDS") {
-      const fields = scanFields();
-      const jobDescription = extractJobDescription();
-      updateBadge(fields.length);
+    try {
+      return handleRuntimeMessage(request, sendResponse);
+    } catch (error) {
+      // Never leave the sender hanging: always answer, even on a throw.
       sendResponse({
-        fields,
-        jobDescription,
-        pageTitle: document.title,
-        siteUrl: window.location.href,
-        ats: detectATSProvider(),
+        success: false,
+        error: error instanceof Error ? error.message : "Unknown content script error",
       });
-      return true;
-    }
-
-    if (request.action === "SET_FIELD_VALUE" && request.payload?.fieldId) {
-      const success = setFieldValue(request.payload.fieldId, request.payload.value ?? "");
-      sendResponse({ success });
-      return true;
-    }
-
-    if (request.action === "HIGHLIGHT_FIELD" && request.payload?.fieldId) {
-      sendResponse({ success: highlightField(request.payload.fieldId) });
       return false;
     }
-
-    if (request.action === "TOGGLE_OVERLAY_WIDGET") {
-      ensureWidget()
-        .then(() => {
-          if (widgetState) {
-            setWidgetOpen(!widgetState.isOpen);
-          }
-          sendResponse({ success: true });
-        })
-        .catch((error: Error) => {
-          sendResponse({ success: false, error: error.message });
-        });
-      return true;
-    }
-
-    return false;
   },
 );
+
+function handleRuntimeMessage(
+  request: IncomingMessage,
+  sendResponse: (response?: unknown) => void,
+): boolean {
+  if (request.action === "SCAN_FOR_FIELDS") {
+    const fields = scanFields();
+    const jobDescription = extractJobDescription();
+    updateBadge(fields.length);
+    sendResponse({
+      fields,
+      // Only the top frame's description is used by the caller.
+      jobDescription: isTopFrame ? jobDescription : "",
+      pageTitle: document.title,
+      siteUrl: window.location.href,
+      ats: detectATSProvider(),
+    });
+    return true;
+  }
+
+  if (request.action === "SET_FIELD_VALUE" && request.payload?.fieldId) {
+    const success = setFieldValue(request.payload.fieldId, request.payload.value ?? "");
+    sendResponse({ success });
+    return true;
+  }
+
+  if (request.action === "HIGHLIGHT_FIELD" && request.payload?.fieldId) {
+    sendResponse({ success: highlightField(request.payload.fieldId) });
+    return false;
+  }
+
+  if (request.action === "PING_FRAME") {
+    // The background rebuilds its frame registry by broadcasting this.
+    try {
+      chrome.runtime.sendMessage({ action: "FRAME_READY" }, () => {
+        // The background does not answer this notification.
+        void chrome.runtime.lastError;
+      });
+    } catch {
+      // Extension context invalidated.
+    }
+    return false;
+  }
+
+  if (request.action === "TOGGLE_OVERLAY_WIDGET") {
+    if (!isTopFrame) return false;
+
+    ensureWidget()
+      .then(() => {
+        if (widgetState) {
+          setWidgetOpen(!widgetState.isOpen);
+        }
+        sendResponse({ success: true });
+      })
+      .catch((error: Error) => {
+        sendResponse({ success: false, error: error.message });
+      });
+    return true;
+  }
+
+  return false;
+}
 
 /**
  * Learns from what the candidate actually left on the page.
@@ -124,15 +191,39 @@ chrome.runtime.onMessage.addListener(
  * place that can report values the extension did not write, which is what makes
  * it worth learning from rather than a copy of what we just applied.
  */
-function collectLearnableAnswers(): LearnableAnswer[] {
+/**
+ * Only values that belong to a job application are worth remembering. Search
+ * boxes, newsletter inputs and login forms share the page but not the meaning.
+ */
+// Word-boundary pattern: avoids "capacity" matching "city" or "username"
+// matching "name".
+const APPLICATION_FIELD_PATTERN =
+  /(^|[^a-z0-9])(name|email|phone|mobile|address|city|state|country|zip|postal|linkedin|github|portfolio|website|resume|cv|cover letter|work|company|employer|role|title|education|degree|university|school|experience|notice|availability|relocation|salary|authorization|sponsorship|gender|veteran|disability)([^a-z0-9]|$)/;
+
+function isApplicationRelevantField(descriptor: FieldDescriptor) {
+  if (
+    descriptor.type === "email" ||
+    descriptor.type === "tel" ||
+    descriptor.type === "url"
+  ) {
+    return true;
+  }
+
+  const text =
+    `${descriptor.label} ${descriptor.placeholder} ${descriptor.name} ${descriptor.group} ${descriptor.context}`.toLowerCase();
+
+  return APPLICATION_FIELD_PATTERN.test(text);
+}
+
+function collectLearnableAnswers(descriptors: FieldDescriptor[]): LearnableAnswer[] {
   const seenRadioGroups = new Set<string>();
   const answers: LearnableAnswer[] = [];
 
-  for (const descriptor of scanFields()) {
+  for (const descriptor of descriptors) {
     const value = descriptor.currentValue.trim();
     const label = descriptor.label || descriptor.placeholder || descriptor.name;
     if (!value || !label) continue;
-    if (descriptor.type === "password") continue;
+    if (!isApplicationRelevantField(descriptor)) continue;
 
     if (descriptor.type === "radio") {
       if (seenRadioGroups.has(descriptor.id)) continue;
@@ -150,8 +241,25 @@ function collectLearnableAnswers(): LearnableAnswer[] {
 }
 
 function reportLearnedAnswers() {
-  const answers = collectLearnableAnswers();
+  // Only the top frame owns the widget and the learning loop.
+  if (window.top !== window) return;
+
+  const ats = detectATSProvider();
+  const hasFormFields = Boolean(
+    document.querySelector("form input, form textarea, form select, input[type='email']"),
+  );
+
+  // Cheap gate before the (potentially expensive) full scan.
+  if (ats === "generic" && !hasFormFields) return;
+
+  const descriptors = scanFields();
+  const answers = collectLearnableAnswers(descriptors);
   if (!answers.length) return;
+
+  // Only learn on pages that look like a job application.
+  const looksLikeApplication =
+    descriptors.filter(isApplicationRelevantField).length >= 2;
+  if (ats === "generic" && !looksLikeApplication) return;
 
   try {
     chrome.runtime.sendMessage(
@@ -159,7 +267,9 @@ function reportLearnedAnswers() {
         action: "REMEMBER_ANSWERS",
         payload: {
           siteUrl: window.location.href,
-          ats: detectATSProvider(),
+          ats,
+          // Untrusted page values stay scoped to the site they came from.
+          scope: "site",
           answers,
         },
       },
@@ -174,16 +284,18 @@ function reportLearnedAnswers() {
   }
 }
 
-if (document.body) {
-  void ensureWidget();
-} else {
-  window.addEventListener(
-    "DOMContentLoaded",
-    () => {
-      void ensureWidget();
-    },
-    { once: true },
-  );
+if (isTopFrame) {
+  if (document.body) {
+    void ensureWidget();
+  } else {
+    window.addEventListener(
+      "DOMContentLoaded",
+      () => {
+        void ensureWidget();
+      },
+      { once: true },
+    );
+  }
 }
 
 document.addEventListener(
@@ -205,13 +317,17 @@ document.addEventListener(
   true,
 );
 
+let resizeTimer: number | undefined;
 window.addEventListener("resize", () => {
-  if (!widgetReady || !widgetState) return;
+  if (resizeTimer) window.clearTimeout(resizeTimer);
+  resizeTimer = window.setTimeout(() => {
+    if (!widgetReady || !widgetState) return;
 
-  const clamped = clampWidgetPosition(widgetState.x, widgetState.y);
-  widgetState = { ...widgetState, ...clamped };
-  applyWidgetPosition();
-  void saveWidgetState();
+    const clamped = clampWidgetPosition(widgetState.x, widgetState.y);
+    widgetState = { ...widgetState, ...clamped };
+    applyWidgetPosition();
+    void saveWidgetState();
+  }, 150);
 });
 
 window.addEventListener("keydown", (event: KeyboardEvent) => {
@@ -240,16 +356,45 @@ function isEventInsidePanel(event: Event) {
   return event.composedPath().includes(widgetPanel);
 }
 
-async function ensureWidget() {
-  if (widgetReady) return;
+function ensureWidget(): Promise<void> {
+  // The page can delete the host (SPA re-render, DOM sweep), so a "ready" flag
+  // alone is not enough - the host must still be in the document.
+  if (widgetReady && widgetHost?.isConnected) return Promise.resolve();
+
+  if (!widgetHost?.isConnected) {
+    // The old host (and its frame) are gone; allow a clean rebuild.
+    frameRequested = false;
+    widgetFrame = null;
+  }
+
+  widgetReady = false;
+
+  if (!widgetInitPromise) {
+    widgetInitPromise = initWidget()
+      .then(() => {
+        // Release the cache so a later call can re-init if the host is removed.
+        widgetInitPromise = null;
+      })
+      .catch((error) => {
+        widgetInitPromise = null;
+        throw error;
+      });
+  }
+
+  return widgetInitPromise;
+}
+
+async function initWidget() {
   if (!document.body) throw new Error("Document body is not available");
 
   widgetState = await loadWidgetState();
 
   const host = document.createElement("div");
   host.id = WIDGET_HOST_ID;
+  widgetHost = host;
 
-  const shadowRoot = host.attachShadow({ mode: "open" });
+  // Closed: page scripts cannot reach into the widget or tamper with it.
+  const shadowRoot = host.attachShadow({ mode: "closed" });
   const style = document.createElement("style");
   style.textContent = `
     :host {
@@ -384,7 +529,9 @@ async function ensureWidget() {
 
   bindWidgetEvents();
   applyWidgetPosition();
-  setWidgetOpen(widgetState.isOpen, false);
+  // Open state is per-visit: position persists, but the panel always starts
+  // minimized so the widget does not pop open on every page.
+  setWidgetOpen(false, false);
 
   widgetReady = true;
 }
@@ -397,6 +544,13 @@ function ensureFrame() {
   widgetFrame.className = "frame";
   widgetFrame.src = WIDGET_IFRAME_URL;
   widgetFrame.title = "AI Job Autofill";
+  // If the frame ever fails to load, allow a later retry instead of staying
+  // stuck with a blank panel forever.
+  widgetFrame.addEventListener("error", () => {
+    frameRequested = false;
+    widgetFrame?.remove();
+    widgetFrame = null;
+  });
   widgetPanel.appendChild(widgetFrame);
 }
 
@@ -442,10 +596,18 @@ function bindWidgetEvents() {
     applyWidgetPosition();
   });
 
+  const releasePointer = (event: PointerEvent) => {
+    try {
+      bubbleButton?.releasePointerCapture(event.pointerId);
+    } catch {
+      // Capture may already be gone (element removed, pointercancel order).
+    }
+  };
+
   bubbleButton.addEventListener("pointerup", async (event: PointerEvent) => {
     if (pointerId !== event.pointerId) return;
 
-    bubbleButton?.releasePointerCapture(event.pointerId);
+    releasePointer(event);
     pointerId = null;
 
     if (dragged) {
@@ -460,7 +622,7 @@ function bindWidgetEvents() {
   bubbleButton.addEventListener("pointercancel", async (event: PointerEvent) => {
     if (pointerId !== event.pointerId) return;
 
-    bubbleButton?.releasePointerCapture(event.pointerId);
+    releasePointer(event);
     pointerId = null;
 
     if (dragged) {
@@ -481,7 +643,8 @@ function snapBubbleToNearestEdge() {
   if (!widgetState) return;
 
   const maxX = window.innerWidth - WIDGET_BUBBLE_SIZE - WIDGET_MARGIN;
-  const snappedX = widgetState.x < maxX / 2 ? WIDGET_MARGIN : maxX;
+  const midpoint = WIDGET_MARGIN + (maxX - WIDGET_MARGIN) / 2;
+  const snappedX = widgetState.x < midpoint ? WIDGET_MARGIN : maxX;
   const clamped = clampWidgetPosition(snappedX, widgetState.y);
 
   widgetState = { ...widgetState, ...clamped };
@@ -560,25 +723,29 @@ function updateBadge(count: number) {
 }
 
 function loadWidgetState(): Promise<WidgetState> {
+  const defaults: WidgetState = {
+    x: window.innerWidth - WIDGET_BUBBLE_SIZE - 24,
+    y: window.innerHeight - WIDGET_BUBBLE_SIZE - 24,
+    isOpen: false,
+  };
+
   return new Promise((resolve) => {
-    chrome.storage.local.get([WIDGET_STORAGE_KEY], (result) => {
-      const storedState = result[WIDGET_STORAGE_KEY] as Partial<WidgetState> | undefined;
-      const defaults = {
-        x: window.innerWidth - WIDGET_BUBBLE_SIZE - 24,
-        y: window.innerHeight - WIDGET_BUBBLE_SIZE - 24,
-        isOpen: false,
-      };
+    try {
+      chrome.storage.local.get([WIDGET_STORAGE_KEY], (result) => {
+        void chrome.runtime.lastError;
+        const storedState = result?.[WIDGET_STORAGE_KEY] as
+          | Partial<WidgetState>
+          | undefined;
 
-      const resolved = {
-        ...defaults,
-        ...(storedState ?? {}),
-      };
+        const x = Number.isFinite(storedState?.x) ? storedState!.x! : defaults.x;
+        const y = Number.isFinite(storedState?.y) ? storedState!.y! : defaults.y;
 
-      resolve({
-        ...resolved,
-        ...clampWidgetPosition(resolved.x, resolved.y),
+        // Only position is restored; open state is per-visit.
+        resolve({ ...defaults, ...clampWidgetPosition(x, y) });
       });
-    });
+    } catch {
+      resolve(defaults);
+    }
   });
 }
 
@@ -586,9 +753,17 @@ function saveWidgetState(): Promise<void> {
   if (!widgetState) return Promise.resolve();
 
   return new Promise((resolve) => {
-    chrome.storage.local.set({ [WIDGET_STORAGE_KEY]: widgetState }, () => {
+    try {
+      chrome.storage.local.set(
+        { [WIDGET_STORAGE_KEY]: { x: widgetState!.x, y: widgetState!.y } },
+        () => {
+          void chrome.runtime.lastError;
+          resolve();
+        },
+      );
+    } catch {
       resolve();
-    });
+    }
   });
 }
 
@@ -609,6 +784,8 @@ function extractJobDescription() {
     }
   }
 
+  if (!document.body) return "";
+
   // Fallback: clean the body text to reduce tokens
   const clone = document.body.cloneNode(true) as HTMLElement;
   const elementsToRemove = clone.querySelectorAll(
@@ -624,64 +801,159 @@ function extractJobDescription() {
     return textMatches.join("\n\n").substring(0, 15000);
   }
 
-  return document.body.innerText.substring(0, 10000);
+  return (document.body.innerText || "").substring(0, 10000);
 }
 
-function isVisibleFormField(
-  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-) {
-  const style = window.getComputedStyle(el);
+type FormElement = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
 
-  return (
-    style.display !== "none" &&
-    style.visibility !== "hidden" &&
-    !el.disabled &&
-    !el.hasAttribute("readonly") &&
-    el.type !== "hidden" &&
-    el.type !== "submit" &&
-    el.type !== "button" &&
-    el.type !== "image" &&
-    el.type !== "file" &&
-    !el.closest('[aria-hidden="true"]') &&
-    !el.closest(`#${WIDGET_HOST_ID}`)
+/**
+ * Walks the light DOM and open shadow roots. Native `querySelectorAll` stops
+ * at every shadow boundary, and many ATS widgets are web components. Frames
+ * are handled separately by the per-frame scan aggregation.
+ */
+function collectFormElements(
+  root: Document | ShadowRoot,
+  collected: FormElement[] = [],
+): FormElement[] {
+  root
+    .querySelectorAll<FormElement>("input, textarea, select")
+    .forEach((el) => collected.push(el));
+
+  root.querySelectorAll("*").forEach((el) => {
+    if (el.shadowRoot) {
+      collectFormElements(el.shadowRoot, collected);
+    }
+  });
+
+  // Frames are not traversed here: with all_frames every frame runs its own
+  // content script, and the background merges per-frame scans.
+
+  return collected;
+}
+
+const elementIdentities = new WeakMap<Element, number>();
+let elementIdentityCounter = 0;
+
+function elementIdentity(element: Element | null) {
+  if (!element) return "none";
+
+  let identity = elementIdentities.get(element);
+  if (identity === undefined) {
+    elementIdentityCounter += 1;
+    identity = elementIdentityCounter;
+    elementIdentities.set(element, identity);
+  }
+
+  return `el-${identity}`;
+}
+
+function isVisibleFormField(el: FormElement) {
+  if (isCredentialField(el)) return false;
+  if (el.matches(":disabled")) return false;
+  if (el.hasAttribute("readonly")) return false;
+  if (
+    el.type === "hidden" ||
+    el.type === "submit" ||
+    el.type === "button" ||
+    el.type === "image" ||
+    el.type === "file" ||
+    el.type === "search"
+  ) {
+    return false;
+  }
+  if (el.closest('[aria-hidden="true"]')) return false;
+  if (el.getClientRects().length === 0) return false;
+
+  const view = el.ownerDocument.defaultView;
+  if (!view) return false;
+
+  const style = view.getComputedStyle(el);
+  return style.display !== "none" && style.visibility !== "hidden";
+}
+
+function radioGroupKey(radio: HTMLInputElement, index: number) {
+  if (radio.name) {
+    return `name:${radio.name}::${elementIdentity(radio.form)}::${elementIdentity(radio.ownerDocument.documentElement)}`;
+  }
+
+  const container = radio.closest("fieldset, [role='radiogroup']");
+  return container ? `container:${elementIdentity(container)}` : `solo:${index}`;
+}
+
+/**
+ * All radios that belong to the same scanned group, found by their shared
+ * dataset id so shadow roots and frames are covered.
+ */
+function radioGroupElements(anyRadio: HTMLInputElement) {
+  const groupId = anyRadio.dataset[WIDGET_DATASET_KEY];
+  if (!groupId) return [anyRadio];
+
+  return collectFormElements(anyRadio.ownerDocument).filter(
+    (el): el is HTMLInputElement =>
+      el.tagName === "INPUT" &&
+      (el as HTMLInputElement).type === "radio" &&
+      el.dataset[WIDGET_DATASET_KEY] === groupId,
   );
 }
 
+let fieldElementIndex = new Map<string, FormElement>();
+
 function scanFields(): FieldDescriptor[] {
-  const inputElements = Array.from(
-    document.querySelectorAll("input, textarea, select"),
-  ) as (HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement)[];
+  fieldElementIndex = new Map();
 
-  const seenRadioGroups = new Set<string>();
+  const radioGroups = new Map<
+    string,
+    { first: HTMLInputElement; radios: HTMLInputElement[] }
+  >();
+  const radioOrder: string[] = [];
+  const descriptors: FieldDescriptor[] = [];
 
-  return inputElements
-    .filter(isVisibleFormField)
-    .flatMap((el) => {
-      if (el instanceof HTMLInputElement && el.type === "radio") {
-        if (!el.name || seenRadioGroups.has(el.name)) return [];
-        seenRadioGroups.add(el.name);
-        return [describeRadioGroup(el)];
+  // Group every radio, including hidden ones: a hidden checked radio still
+  // answers the question and must not look blank. Visibility only decides
+  // whether the group is offered at all, and what can be clicked.
+  collectFormElements(document).forEach((el, index) => {
+    if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "radio") {
+      const radio = el as HTMLInputElement;
+      const groupKey = radioGroupKey(radio, index);
+      const group = radioGroups.get(groupKey);
+
+      if (group) {
+        group.radios.push(radio);
+      } else {
+        radioGroups.set(groupKey, { first: radio, radios: [radio] });
+        radioOrder.push(groupKey);
       }
+      return;
+    }
 
-      return [describeField(el)];
-    });
+    if (isVisibleFormField(el)) {
+      descriptors.push(describeField(el));
+    }
+  });
+
+  for (const groupKey of radioOrder) {
+    const group = radioGroups.get(groupKey)!;
+    if (!group.radios.some((radio) => isVisibleFormField(radio))) continue;
+    descriptors.push(describeRadioGroup(group.first, group.radios));
+  }
+
+  const seenIds = new Set<string>();
+  return descriptors.filter((descriptor) => {
+    if (seenIds.has(descriptor.id)) return false;
+    seenIds.add(descriptor.id);
+    return true;
+  });
 }
 
-function describeField(
-  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-): FieldDescriptor {
+function describeField(el: FormElement): FieldDescriptor {
   const label = resolveFieldLabel(el);
   const context = collectFieldContext(el);
   const group = collectFieldGroup(el, label);
+  // Stable per element across scans, unique even when ids/names repeat.
   const fieldId =
-    el.id ||
-    el.name ||
-    el.dataset[WIDGET_DATASET_KEY] ||
-    `field-${crypto.randomUUID()}`;
-
-  if (!el.id && !el.name) {
-    el.dataset[WIDGET_DATASET_KEY] = fieldId;
-  }
+    el.dataset[WIDGET_DATASET_KEY] ?? `field-${createFieldToken()}`;
+  el.dataset[WIDGET_DATASET_KEY] = fieldId;
+  fieldElementIndex.set(fieldId, el);
 
   return {
     id: fieldId,
@@ -692,8 +964,8 @@ function describeField(
     label,
     required: el.required || el.getAttribute("aria-required") === "true",
     options:
-      el instanceof HTMLSelectElement
-        ? Array.from(el.options)
+      el.tagName === "SELECT"
+        ? Array.from((el as HTMLSelectElement).options)
             .map((option) => ({
               value: option.value,
               text: option.textContent?.trim() || "",
@@ -708,13 +980,10 @@ function describeField(
   };
 }
 
-function describeRadioGroup(firstRadio: HTMLInputElement): FieldDescriptor {
-  const radios = Array.from(
-    document.querySelectorAll(
-      `input[type="radio"][name="${cssEscape(firstRadio.name)}"]`,
-    ),
-  ) as HTMLInputElement[];
-
+function describeRadioGroup(
+  firstRadio: HTMLInputElement,
+  radios: HTMLInputElement[],
+): FieldDescriptor {
   const options = radios.map((radio) => ({
     value: radio.value,
     text: getControlLabel(radio) || radio.value,
@@ -726,7 +995,19 @@ function describeRadioGroup(firstRadio: HTMLInputElement): FieldDescriptor {
     labelledTextFor(firstRadio) ||
     containerHeuristicLabel(firstRadio);
 
-  const fieldId = firstRadio.name;
+  // Reuse an id only when the whole group shares it: after a radio moves
+  // between groups, reusing the old id would make two groups collide.
+  const sharedId = firstRadio.dataset[WIDGET_DATASET_KEY];
+  const fieldId =
+    sharedId &&
+    radios.every((radio) => radio.dataset[WIDGET_DATASET_KEY] === sharedId)
+      ? sharedId
+      : `radio-${createFieldToken()}`;
+  for (const radio of radios) {
+    radio.dataset[WIDGET_DATASET_KEY] = fieldId;
+  }
+  fieldElementIndex.set(fieldId, firstRadio);
+
   const context = collectFieldContext(firstRadio);
   const group = collectFieldGroup(firstRadio, label);
 
@@ -755,12 +1036,12 @@ function cssEscape(value: string) {
   return value.replace(/["\\]/g, "\\$&");
 }
 
-function labelledTextFor(
-  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-) {
+function labelledTextFor(el: FormElement) {
   if (!el.id) return "";
 
-  const labelEl = document.querySelector(`label[for="${cssEscape(el.id)}"]`);
+  const labelEl = el.ownerDocument.querySelector(
+    `label[for="${cssEscape(el.id)}"]`,
+  );
   return labelEl?.textContent?.trim() || "";
 }
 
@@ -799,7 +1080,7 @@ function resolveFieldLabel(
   if (!label && el.getAttribute("aria-labelledby")) {
     const labeledBy = el.getAttribute("aria-labelledby");
     if (labeledBy) {
-      label = labelledByIds(labeledBy);
+      label = labelledByIds(labeledBy, el.ownerDocument);
     }
   }
 
@@ -820,10 +1101,10 @@ function resolveFieldLabel(
   return label;
 }
 
-function labelledByIds(ids: string) {
+function labelledByIds(ids: string, doc: Document = document) {
   return ids
     .split(/\s+/)
-    .map((id) => document.getElementById(id)?.textContent?.trim() || "")
+    .map((id) => doc.getElementById(id)?.textContent?.trim() || "")
     .filter(Boolean)
     .join(" ");
 }
@@ -836,45 +1117,67 @@ function setFieldValue(fieldId: string, value: string) {
   const el = resolveFieldElement(fieldId);
   if (!el) return false;
 
-  if (el instanceof HTMLInputElement && el.type === "radio") {
-    return applyRadioValue(el, value);
+  // Defense in depth: credentials are excluded at scan time, but never fill one.
+  if (isCredentialField(el)) return false;
+
+  // Tag/type checks, not `instanceof`: iframe elements belong to another realm.
+  if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "radio") {
+    return applyRadioValue(el as HTMLInputElement, value);
   }
 
-  if (el.type === "checkbox") {
-    const shouldBeChecked = ["true", "yes", "sim", "1"].includes(value.toLowerCase());
-    if (!(el instanceof HTMLInputElement)) return false;
+  if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "checkbox") {
+    const checkbox = el as HTMLInputElement;
+    const shouldBeChecked = ["true", "yes", "sim", "1"].includes(
+      value.trim().toLowerCase(),
+    );
 
-    if (el.checked !== shouldBeChecked) {
-      el.click(); // Better for triggering framework listeners
-      el.checked = shouldBeChecked;
+    if (checkbox.checked !== shouldBeChecked) {
+      checkbox.click();
+      // A disabled or framework-controlled box may refuse the click.
+      if (checkbox.checked !== shouldBeChecked) return false;
     }
+
+    checkbox.dispatchEvent(new Event("input", { bubbles: true }));
+    checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+
+  if (el.tagName === "SELECT") {
+    const select = el as HTMLSelectElement;
+    const desired = value.trim().toLowerCase();
+    const index = Array.from(select.options).findIndex(
+      (option) =>
+        option.value.trim().toLowerCase() === desired ||
+        (option.textContent ?? "").trim().toLowerCase() === desired,
+    );
+
+    // Setting an unmatched value silently clears a native select, so refuse.
+    if (index < 0) return false;
+
+    select.selectedIndex = index;
+    select.dispatchEvent(new Event("input", { bubbles: true }));
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    return select.selectedIndex === index;
+  }
+
+  // Native setters bypass React/Vue value traps. Resolve them from the
+  // element's own realm so elements inside iframes work too.
+  const view = el.ownerDocument.defaultView;
+  const nativeInputValueSetter = view
+    ? Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, "value")?.set
+    : undefined;
+  const nativeTextAreaValueSetter = view
+    ? Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, "value")?.set
+    : undefined;
+  const setter =
+    el.tagName === "TEXTAREA" ? nativeTextAreaValueSetter : nativeInputValueSetter;
+
+  if (setter) {
+    setter.call(el, value);
   } else {
-    // Attempt to bypass React/Vue value setters which often block simple el.value = x
-    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-      window.HTMLInputElement.prototype,
-      "value",
-    )?.set;
-    const nativeTextAreaValueSetter = Object.getOwnPropertyDescriptor(
-      window.HTMLTextAreaElement.prototype,
-      "value",
-    )?.set;
-    const nativeSelectValueSetter = Object.getOwnPropertyDescriptor(
-      window.HTMLSelectElement.prototype,
-      "value",
-    )?.set;
-
-    let setter = nativeInputValueSetter;
-    if (el.tagName === "TEXTAREA") setter = nativeTextAreaValueSetter;
-    if (el.tagName === "SELECT") setter = nativeSelectValueSetter;
-
-    if (setter && setter.call) {
-      setter.call(el, value);
-    } else {
-      el.value = value;
-    }
+    el.value = value;
   }
 
-  // Dispatch events to notify the page's framework
   el.dispatchEvent(new Event("input", { bubbles: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
 
@@ -882,12 +1185,10 @@ function setFieldValue(fieldId: string, value: string) {
 }
 
 function applyRadioValue(anyRadioInGroup: HTMLInputElement, value: string) {
-  const radios = Array.from(
-    document.querySelectorAll(
-      `input[type="radio"][name="${cssEscape(anyRadioInGroup.name)}"]`,
-    ),
-  ) as HTMLInputElement[];
-
+  // Only enabled, rendered radios are clickable targets.
+  const radios = radioGroupElements(anyRadioInGroup).filter(
+    (radio) => !radio.disabled && radio.getClientRects().length > 0,
+  );
   if (!radios.length) return false;
 
   const desired = value.trim().toLowerCase();
@@ -926,67 +1227,58 @@ function applyRadioValue(anyRadioInGroup: HTMLInputElement, value: string) {
 
   if (!target.checked) {
     target.click();
+    if (!target.checked) return false;
   }
-  target.checked = true;
+
   target.dispatchEvent(new Event("input", { bubbles: true }));
   target.dispatchEvent(new Event("change", { bubbles: true }));
 
   return true;
 }
 
-function resolveFieldElement(
-  fieldId: string,
-): HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null {
-  return (
-    (document.getElementById(fieldId) as
-      | HTMLInputElement
-      | HTMLTextAreaElement
-      | HTMLSelectElement
-      | null) ||
-    (document.querySelector(`[name="${cssEscape(fieldId)}"]`) as
-      | HTMLInputElement
-      | HTMLTextAreaElement
-      | HTMLSelectElement
-      | null) ||
-    (document.querySelector(
-      `[data-${camelToKebabCase(WIDGET_DATASET_KEY)}="${fieldId}"]`,
-    ) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null)
-  );
+function resolveFieldElement(fieldId: string): FormElement | null {
+  const cached = fieldElementIndex.get(fieldId);
+  if (cached?.isConnected) return cached;
+
+  for (const el of collectFormElements(document)) {
+    if (el.dataset[WIDGET_DATASET_KEY] === fieldId) {
+      fieldElementIndex.set(fieldId, el);
+      return el;
+    }
+  }
+
+  return null;
 }
 
 function highlightField(fieldId: string) {
   const el = resolveFieldElement(fieldId);
-  if (!(el instanceof HTMLElement)) return false;
+  if (!el) return false;
 
   clearHighlight();
 
-  highlightedElement = el;
-  const previousOutline = el.style.outline;
-  const previousOutlineOffset = el.style.outlineOffset;
+  highlightedElement = el as HTMLElement;
+  highlightedOutline = el.style.outline;
+  highlightedOutlineOffset = el.style.outlineOffset;
 
   el.scrollIntoView({ behavior: "smooth", block: "center" });
   el.style.outline = "2px solid #2563eb";
   el.style.outlineOffset = "2px";
 
   highlightTimer = window.setTimeout(() => {
-    clearHighlight(previousOutline, previousOutlineOffset);
+    clearHighlight();
   }, 1800);
 
   return true;
 }
 
-function clearHighlight(previousOutline?: string, previousOutlineOffset?: string) {
+function clearHighlight() {
   window.clearTimeout(highlightTimer);
 
   if (highlightedElement) {
-    highlightedElement.style.outline = previousOutline ?? "";
-    highlightedElement.style.outlineOffset = previousOutlineOffset ?? "";
+    highlightedElement.style.outline = highlightedOutline;
+    highlightedElement.style.outlineOffset = highlightedOutlineOffset;
     highlightedElement = null;
   }
-}
-
-function camelToKebabCase(value: string) {
-  return value.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
 }
 
 function collectFieldContext(
@@ -1010,7 +1302,7 @@ function describedByText(
   const describedBy = el.getAttribute("aria-describedby");
   if (!describedBy) return "";
 
-  return labelledByIds(describedBy);
+  return labelledByIds(describedBy, el.ownerDocument);
 }
 
 function collectFieldGroup(
@@ -1026,33 +1318,17 @@ function collectFieldGroup(
   return group?.replace(/\s+/g, " ").trim().slice(0, 120) || "";
 }
 
-function detectComponentKind(
-  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-) {
-  if (el instanceof HTMLSelectElement) return "native-select";
-  if (el instanceof HTMLTextAreaElement) return "textarea";
+function detectComponentKind(el: FormElement) {
+  if (el.tagName === "SELECT") return "native-select";
+  if (el.tagName === "TEXTAREA") return "textarea";
   if (el.getAttribute("role") === "combobox") return "combobox";
   if (el.type === "checkbox") return "checkbox";
   if (el.type === "radio") return "radio";
   return "text-input";
 }
 
-function inferRiskLevel(label: string, context: string, fieldType: string) {
-  const combined = `${label} ${context} ${fieldType}`.toLowerCase();
-
-  if (
-    /salary|compensation|sponsorship|authorization|visa|cover letter|motivation|privacy|terms|consent/.test(
-      combined,
-    )
-  ) {
-    return "high";
-  }
-
-  if (/location|experience|education|start date|notice/.test(combined)) {
-    return "medium";
-  }
-
-  return "low";
+function hostMatches(host: string, domain: string) {
+  return host === domain || host.endsWith(`.${domain}`);
 }
 
 function detectATSProvider() {
@@ -1066,20 +1342,17 @@ function detectATSProvider() {
     }
   };
 
-  if (host.includes("myworkdayjobs") || host.includes("workday")) {
+  if (hostMatches(host, "myworkdayjobs.com") || hostMatches(host, "workday.com")) {
     return "workday";
   }
-  if (host.includes("greenhouse") || has("iframe[src*='boards.greenhouse.io'], #application")) {
+  if (hostMatches(host, "greenhouse.io") || has("iframe[src*='boards.greenhouse.io']")) {
     return "greenhouse";
   }
-  if (host.includes("lever.co") || has("#apply-form, .lever-job-posting, .posting")) {
+  if (hostMatches(host, "lever.co") || has("#apply-form")) {
     return "lever";
   }
-  if (host.includes("ashby") || has("iframe[src*='ashbyhq.com'], [class*='ashby']")) {
+  if (hostMatches(host, "ashbyhq.com") || has("iframe[src*='ashbyhq.com']")) {
     return "ashby";
-  }
-  if (has("[data-automation-id]")) {
-    return "workday";
   }
 
   return "generic";

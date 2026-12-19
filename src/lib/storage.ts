@@ -138,14 +138,23 @@ function migrateLegacyState(result: Record<string, unknown>): AppStorageState {
 const storage = globalThis.chrome?.storage?.local;
 
 export function getStorageState(): Promise<AppStorageState> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (!storage) {
       resolve(cloneDefaultState());
       return;
     }
 
     storage.get(LEGACY_KEYS, (result) => {
-      resolve(migrateLegacyState(result));
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message ?? "Failed to read storage."));
+        return;
+      }
+
+      try {
+        resolve(migrateLegacyState(result ?? {}));
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error("Failed to read storage."));
+      }
     });
   });
 }
@@ -162,7 +171,7 @@ export function saveStorageState(state: AppStorageState): Promise<void> {
     history: normalizeHistory(state.history),
   };
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (!storage) {
       resolve();
       return;
@@ -172,7 +181,21 @@ export function saveStorageState(state: AppStorageState): Promise<void> {
       {
         [APP_STATE_KEY]: normalizedState,
       },
-      () => resolve(),
+      () => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message ?? "Failed to write storage."));
+          return;
+        }
+
+        // The legacy keys hold stale copies of the API key and resume.
+        storage.remove(
+          LEGACY_KEYS.filter((key) => key !== APP_STATE_KEY),
+          () => {
+            void chrome.runtime.lastError;
+            resolve();
+          },
+        );
+      },
     );
   });
 }

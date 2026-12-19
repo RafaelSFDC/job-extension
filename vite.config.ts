@@ -3,8 +3,7 @@ import react from "@vitejs/plugin-react";
 import { crx } from "@crxjs/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
 import manifest from "./manifest.json";
-import path from "path";
-import { resolve } from "path";
+import { fileURLToPath, URL } from "node:url";
 
 const DEV_PORT = 5173;
 
@@ -13,7 +12,7 @@ export default defineConfig({
   plugins: [tailwindcss(), react(), crx({ manifest })],
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "./src"),
+      "@": fileURLToPath(new URL("./src", import.meta.url)),
     },
   },
   server: {
@@ -26,7 +25,7 @@ export default defineConfig({
   build: {
     rollupOptions: {
       input: {
-        widget: resolve(__dirname, "index.html"),
+        widget: fileURLToPath(new URL("./index.html", import.meta.url)),
       },
     },
   },

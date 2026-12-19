@@ -1,3 +1,4 @@
+import { memo, useState } from "react";
 import { CrosshairIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -51,19 +52,24 @@ const RISK_VARIANT: Record<
 
 type SuggestionReviewItemProps = {
   suggestion: ReviewSuggestion;
-  onAcceptedChange: (fieldId: string, accepted: boolean) => void;
-  onValueChange: (fieldId: string, value: string) => void;
+  onUpdate: (
+    fieldId: string,
+    patch: Partial<Pick<ReviewSuggestion, "accepted" | "editedValue">>,
+  ) => void;
   onFocusField: (fieldId: string) => void;
 };
 
-export function SuggestionReviewItem({
+export const SuggestionReviewItem = memo(function SuggestionReviewItem({
   suggestion,
-  onAcceptedChange,
-  onValueChange,
+  onUpdate,
   onFocusField,
 }: SuggestionReviewItemProps) {
   const controlId = `suggestion-${suggestion.fieldId}`;
-  const isLongValue = suggestion.editedValue.length > LONG_VALUE_THRESHOLD;
+  // Chosen once: switching Input <-> Textarea mid-typing would unmount the
+  // focused control and drop every keystroke after the threshold.
+  const [useTextarea] = useState(
+    () => suggestion.editedValue.length > LONG_VALUE_THRESHOLD,
+  );
   const isEdited = suggestion.editedValue !== suggestion.originalValue;
 
   const controlProps = {
@@ -71,7 +77,7 @@ export function SuggestionReviewItem({
     value: suggestion.editedValue,
     onChange: (
       event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
-    ) => onValueChange(suggestion.fieldId, event.target.value),
+    ) => onUpdate(suggestion.fieldId, { editedValue: event.target.value }),
     onFocus: () => onFocusField(suggestion.fieldId),
   };
 
@@ -83,7 +89,7 @@ export function SuggestionReviewItem({
           <Switch
             checked={suggestion.accepted}
             onCheckedChange={(checked) =>
-              onAcceptedChange(suggestion.fieldId, Boolean(checked))
+              onUpdate(suggestion.fieldId, { accepted: Boolean(checked) })
             }
             aria-label={`Fill ${suggestion.label}`}
           />
@@ -115,7 +121,7 @@ export function SuggestionReviewItem({
             Value for {suggestion.label}
           </FieldLabel>
           <div className="flex items-start gap-1.5">
-            {isLongValue ? (
+            {useTextarea ? (
               <Textarea {...controlProps} rows={4} className="min-h-20 text-xs" />
             ) : (
               <Input {...controlProps} className="text-xs" />
@@ -141,4 +147,4 @@ export function SuggestionReviewItem({
       </ItemContent>
     </Item>
   );
-}
+});

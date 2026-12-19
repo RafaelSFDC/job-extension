@@ -9,6 +9,25 @@
 
 export const MAX_CAPTURED_VALUE_LENGTH = 400;
 
+const CREDENTIAL_AUTOCOMPLETE =
+  /(^|\s)(current-password|new-password|one-time-code|cc-\S+)(\s|$)/;
+
+/**
+ * Credential and payment inputs are never scanned, prompted, learned or
+ * filled. `type=password` is the obvious case; `autocomplete` catches OTP,
+ * current/new password and card fields that may be plain text inputs.
+ */
+export function isCredentialField(el: Element) {
+  // Tag/type checks instead of `instanceof`: elements inside a same-origin
+  // iframe belong to that frame's realm, not this one.
+  if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "password") {
+    return true;
+  }
+
+  const autocomplete = el.getAttribute("autocomplete")?.toLowerCase() ?? "";
+  return CREDENTIAL_AUTOCOMPLETE.test(autocomplete);
+}
+
 function normalizeCapturedValue(value: string) {
   return value.replace(/\s+/g, " ").trim();
 }
@@ -21,17 +40,17 @@ function normalizeCapturedValue(value: string) {
 export function readCurrentValue(
   el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
 ) {
-  if (el instanceof HTMLInputElement && el.type === "checkbox") {
-    return el.checked ? "true" : "";
+  if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "checkbox") {
+    return (el as HTMLInputElement).checked ? "true" : "";
   }
 
   // Never mirror credentials back into prompts or storage.
-  if (el instanceof HTMLInputElement && el.type === "password") {
+  if (isCredentialField(el)) {
     return "";
   }
 
-  if (el instanceof HTMLSelectElement) {
-    const selected = el.selectedOptions[0];
+  if (el.tagName === "SELECT") {
+    const selected = (el as HTMLSelectElement).selectedOptions[0];
     return normalizeCapturedValue(selected?.textContent ?? "").slice(
       0,
       MAX_CAPTURED_VALUE_LENGTH,

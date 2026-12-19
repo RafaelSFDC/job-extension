@@ -5,7 +5,13 @@ import {
   ScanSearchIcon,
   SparklesIcon,
 } from "lucide-react";
-import { useForm, useWatch, type Resolver } from "react-hook-form";
+import {
+  useForm,
+  useWatch,
+  type FieldErrors,
+  type Resolver,
+  type UseFormReturn,
+} from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 
 import { ModeToggle } from "@/components/mode-toggle";
@@ -33,9 +39,9 @@ import {
   Field,
   FieldContent,
   FieldDescription,
-  FieldGroup,
   FieldLabel,
   FieldLegend,
+  FieldSet,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -209,14 +215,65 @@ const PROFILE_GROUPS: ProfileFieldGroupConfig[] = [
 ];
 
 function isEmbeddedWidget() {
-  return new URLSearchParams(window.location.search).get("embedded") === "1";
+  return (
+    window.parent !== window &&
+    new URLSearchParams(window.location.search).get("embedded") === "1"
+  );
 }
 
 function minimizeWidget() {
+  const origins = (
+    window.location as Location & { ancestorOrigins?: DOMStringList }
+  ).ancestorOrigins;
+  const ancestorOrigin = origins?.[0];
+  // Only the embedding page should be able to receive this message. An
+  // opaque origin serializes as "null", which postMessage rejects.
+  const targetOrigin =
+    ancestorOrigin && ancestorOrigin !== "null" ? ancestorOrigin : "*";
+
   window.parent.postMessage(
     { source: "job-extension-ui", type: "MINIMIZE_WIDGET" },
-    "*",
+    targetOrigin,
   );
+}
+
+type WatchedProfileValues = {
+  apiKey?: string;
+  model?: string;
+  customPrompt?: string;
+  preferManualOverrides?: boolean;
+  rawSources?: Partial<ProfileFormValues["rawSources"]>;
+  structuredProfile?: Partial<ProfileFormValues["structuredProfile"]>;
+};
+
+function mergeWithDefaults(
+  watched: WatchedProfileValues | undefined,
+): ProfileFormValues {
+  return {
+    ...EMPTY_PROFILE_FORM_VALUES,
+    ...watched,
+    rawSources: {
+      ...EMPTY_PROFILE_FORM_VALUES.rawSources,
+      ...watched?.rawSources,
+    },
+    structuredProfile: {
+      ...EMPTY_PROFILE_FORM_VALUES.structuredProfile,
+      ...watched?.structuredProfile,
+    },
+  };
+}
+
+/**
+ * Subscribes to the whole form, but only re-renders this small subtree on each
+ * keystroke instead of the entire app.
+ */
+function LiveProfileCompleteness({
+  form,
+}: {
+  form: UseFormReturn<ProfileFormValues>;
+}) {
+  const watched = useWatch({ control: form.control });
+  return <ProfileCompleteness sections={computeCompleteness(mergeWithDefaults(watched))} />;
 }
 
 export default function App() {
@@ -231,26 +288,23 @@ export default function App() {
   });
 
   const flow = useAutofillFlow(form);
-  const watchedValues = useWatch({ control: form.control });
-  const values: ProfileFormValues = {
-    ...EMPTY_PROFILE_FORM_VALUES,
-    ...watchedValues,
-    rawSources: {
-      ...EMPTY_PROFILE_FORM_VALUES.rawSources,
-      ...watchedValues?.rawSources,
-    },
-    structuredProfile: {
-      ...EMPTY_PROFILE_FORM_VALUES.structuredProfile,
-      ...watchedValues?.structuredProfile,
-    },
-  };
-  const completeness = computeCompleteness(values);
+
+  // Narrow subscriptions: only what the shell actually renders.
+  const apiKey = useWatch({ control: form.control, name: "apiKey" });
+  const model = useWatch({ control: form.control, name: "model" });
+  const preferManualOverrides = useWatch({
+    control: form.control,
+    name: "preferManualOverrides",
+  });
+
   const lockedFieldCount = flow.storageState?.profile.lockedFields.length ?? 0;
   const history = flow.storageState?.history ?? [];
   const latestHistory = history[0];
 
   const handleGenerateProfile = () => {
-    if (!values.apiKey) {
+    const currentValues = form.getValues();
+
+    if (!currentValues.apiKey) {
       toast.add({
         title: "Add your Gemini API key in Settings first.",
         type: "error",
@@ -259,7 +313,7 @@ export default function App() {
       return;
     }
 
-    if (!values.rawSources.resume.trim()) {
+    if (!currentValues.rawSources.resume.trim()) {
       toast.add({
         title: "Paste your resume in the Profile tab first.",
         type: "error",
@@ -269,6 +323,16 @@ export default function App() {
     }
 
     void flow.generateProfile();
+  };
+
+  const handleInvalid = (errors: FieldErrors<ProfileFormValues>) => {
+    toast.add({
+      title: "Fix the highlighted fields before saving.",
+      type: "error",
+    });
+    setActiveTab(
+      errors.apiKey || errors.model || errors.customPrompt ? "settings" : "profile",
+    );
   };
 
   return (
@@ -314,7 +378,7 @@ export default function App() {
         </header>
 
         <form
-          onSubmit={form.handleSubmit(flow.saveProfile)}
+          onSubmit={form.handleSubmit(flow.saveProfile, handleInvalid)}
           noValidate
           className="flex min-h-0 flex-1 flex-col"
         >
@@ -345,7 +409,7 @@ export default function App() {
                           variant="ghost"
                           size="sm"
                           onClick={handleGenerateProfile}
-                          disabled={flow.isGeneratingProfile}
+                          disabled={flow.isGeneratingProfile || !flow.isHydrated}
                         >
                           {flow.isGeneratingProfile && (
                             <Spinner data-icon="inline-start" />
@@ -356,7 +420,7 @@ export default function App() {
                     </CardHeader>
 
                     <CardContent className="flex flex-col gap-3">
-                      <ProfileCompleteness sections={completeness} />
+                      <LiveProfileCompleteness form={form} />
 
                       <div className="grid gap-2 sm:grid-cols-2">
                         <div className="flex flex-col gap-1 rounded-lg border border-border/60 px-3 py-2">
@@ -403,15 +467,17 @@ export default function App() {
                         ))}
                       </ToggleGroup>
 
-                      <FieldDescription>
+                      <p className="text-sm text-muted-foreground">
                         {FILL_MODES.find((item) => item.value === fillMode)?.hint}
-                      </FieldDescription>
+                      </p>
 
                       <div className="flex flex-wrap gap-2">
                         <Button
                           type="button"
                           onClick={() => void flow.analyzeCurrentForm(fillMode)}
-                          disabled={flow.isAnalyzing}
+                          disabled={
+                            flow.isAnalyzing || flow.isApplying || !flow.isHydrated
+                          }
                           className="flex-1"
                         >
                           {flow.isAnalyzing ? (
@@ -433,7 +499,10 @@ export default function App() {
                             void flow.applySuggestions("high-confidence")
                           }
                           disabled={
-                            flow.isApplying || flow.highConfidenceCount === 0
+                            flow.isApplying ||
+                            flow.isAnalyzing ||
+                            !flow.isHydrated ||
+                            flow.highConfidenceCount === 0
                           }
                         >
                           {flow.isApplying && <Spinner data-icon="inline-start" />}
@@ -443,8 +512,14 @@ export default function App() {
                           type="button"
                           variant="secondary"
                           onClick={() => void flow.applySuggestions("approved")}
-                          disabled={flow.isApplying || flow.approvedCount === 0}
+                          disabled={
+                            flow.isApplying ||
+                            flow.isAnalyzing ||
+                            !flow.isHydrated ||
+                            flow.approvedCount === 0
+                          }
                         >
+                          {flow.isApplying && <Spinner data-icon="inline-start" />}
                           Fill approved ({flow.approvedCount})
                         </Button>
                       </div>
@@ -469,7 +544,9 @@ export default function App() {
                   {flow.reviewSuggestions.length === 0 ? (
                     <Empty>
                       <EmptyHeader>
-                        <EmptyMedia variant="icon" />
+                        <EmptyMedia variant="icon">
+                          <ScanSearchIcon />
+                        </EmptyMedia>
                         <EmptyTitle>No suggestions yet</EmptyTitle>
                         <EmptyDescription>
                           Run the analysis on a job application page to see field by field
@@ -483,15 +560,8 @@ export default function App() {
                         <li key={suggestion.fieldId}>
                           <SuggestionReviewItem
                             suggestion={suggestion}
-                            onAcceptedChange={(fieldId, accepted) =>
-                              flow.updateSuggestion(fieldId, { accepted })
-                            }
-                            onValueChange={(fieldId, value) =>
-                              flow.updateSuggestion(fieldId, { editedValue: value })
-                            }
-                            onFocusField={(fieldId) =>
-                              void flow.focusFieldOnPage(fieldId)
-                            }
+                            onUpdate={flow.updateSuggestion}
+                            onFocusField={flow.focusFieldOnPage}
                           />
                         </li>
                       ))}
@@ -510,7 +580,7 @@ export default function App() {
                     </CardHeader>
 
                     <CardContent className="flex flex-col gap-4">
-                      <ProfileCompleteness sections={completeness} />
+                      <LiveProfileCompleteness form={form} />
 
                       <Field
                         orientation="horizontal"
@@ -526,19 +596,21 @@ export default function App() {
                         </FieldContent>
                         <Switch
                           id="prefer-manual-overrides"
-                          checked={values.preferManualOverrides}
+                          checked={preferManualOverrides}
                           onCheckedChange={(checked) =>
-                            form.setValue("preferManualOverrides", Boolean(checked))
+                            form.setValue("preferManualOverrides", Boolean(checked), {
+                              shouldDirty: true,
+                            })
                           }
                         />
                       </Field>
 
                       <Separator />
 
-                      <FieldGroup>
+                      <FieldSet>
                         <FieldLegend variant="label">Onboarding sources</FieldLegend>
                         <ProfileFieldSet groups={SOURCE_GROUPS} form={form} />
-                      </FieldGroup>
+                      </FieldSet>
                     </CardContent>
 
                     <CardFooter className="flex flex-wrap items-center justify-between gap-2">
@@ -564,7 +636,7 @@ export default function App() {
                           variant="secondary"
                           size="sm"
                           onClick={handleGenerateProfile}
-                          disabled={flow.isGeneratingProfile}
+                          disabled={flow.isGeneratingProfile || !flow.isHydrated}
                         >
                           {flow.isGeneratingProfile && (
                             <Spinner data-icon="inline-start" />
@@ -661,7 +733,7 @@ export default function App() {
                         <FieldLabel htmlFor="ai-model">AI model</FieldLabel>
                         <Select
                           items={MODEL_ITEMS}
-                          value={values.model}
+                          value={model}
                           onValueChange={(value) => {
                             if (typeof value === "string") {
                               form.setValue("model", value, { shouldDirty: true });
@@ -696,7 +768,7 @@ export default function App() {
                         />
                       </Field>
 
-                      {!values.apiKey && (
+                      {!apiKey && (
                         <Alert>
                           <AlertTitle>Deterministic rules only</AlertTitle>
                           <AlertDescription>

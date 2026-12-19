@@ -32,6 +32,7 @@ import {
  */
 export function StoredAnswers() {
   const [records, setRecords] = useState<AnswerRecord[] | null>(null);
+  const [confirmingClear, setConfirmingClear] = useState(false);
 
   const refresh = useCallback(async () => {
     setRecords(await listAnswers());
@@ -48,6 +49,14 @@ export function StoredAnswers() {
       cancelled = true;
     };
   }, []);
+
+  // A destructive action needs a second, deliberate click - not one tap.
+  useEffect(() => {
+    if (!confirmingClear) return;
+
+    const timer = window.setTimeout(() => setConfirmingClear(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmingClear]);
 
   if (records === null) {
     return (
@@ -74,21 +83,36 @@ export function StoredAnswers() {
 
   const handleDelete = async (record: AnswerRecord) => {
     // A field also has a site-scoped copy; forgetting by field clears both.
-    await forgetField(record.fieldKey);
+    const ok = await forgetField(record.fieldKey);
     await refresh();
-    toast.add({ title: `Forgot "${record.label}".`, type: "success" });
+    toast.add({
+      title: ok ? `Forgot "${record.label}".` : `Could not forget "${record.label}".`,
+      type: ok ? "success" : "error",
+    });
   };
 
   const handleDeleteScope = async (record: AnswerRecord) => {
-    await deleteAnswer(record.key);
+    const ok = await deleteAnswer(record.key);
     await refresh();
-    toast.add({ title: `Removed "${record.label}".`, type: "success" });
+    toast.add({
+      title: ok ? `Removed "${record.label}".` : `Could not remove "${record.label}".`,
+      type: ok ? "success" : "error",
+    });
   };
 
   const handleClear = async () => {
-    await clearAnswers();
+    if (!confirmingClear) {
+      setConfirmingClear(true);
+      return;
+    }
+
+    const ok = await clearAnswers();
+    setConfirmingClear(false);
     await refresh();
-    toast.add({ title: "All stored answers deleted.", type: "success" });
+    toast.add({
+      title: ok ? "All stored answers deleted." : "Could not delete stored answers.",
+      type: ok ? "success" : "error",
+    });
   };
 
   return (
@@ -105,17 +129,25 @@ export function StoredAnswers() {
             render={
               <Button
                 type="button"
-                variant="ghost"
+                variant={confirmingClear ? "destructive" : "ghost"}
                 size="sm"
                 onClick={handleClear}
-                aria-label="Delete all stored answers"
+                aria-label={
+                  confirmingClear
+                    ? "Confirm deleting all stored answers"
+                    : "Delete all stored answers"
+                }
               />
             }
           >
             <Trash2Icon data-icon="inline-start" />
-            Delete all
+            {confirmingClear ? "Confirm delete" : "Delete all"}
           </TooltipTrigger>
-          <TooltipContent>Removes every stored answer</TooltipContent>
+          <TooltipContent>
+            {confirmingClear
+              ? "Click again to delete every stored answer"
+              : "Removes every stored answer"}
+          </TooltipContent>
         </Tooltip>
       </div>
 

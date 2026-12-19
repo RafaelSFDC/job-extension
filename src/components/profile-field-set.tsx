@@ -76,6 +76,15 @@ export function ProfileFieldSet({ groups, form }: ProfileFieldSetProps) {
             const error = getFieldError(form.formState.errors, field);
             const message = error?.message;
             const hasError = Boolean(message);
+            const errorId = `${inputId}-error`;
+            const descriptionId = `${inputId}-description`;
+            const describedBy =
+              [
+                field.description && !hasError ? descriptionId : null,
+                hasError ? errorId : null,
+              ]
+                .filter(Boolean)
+                .join(" ") || undefined;
 
             return (
               <Field key={field.name} data-invalid={hasError || undefined}>
@@ -86,6 +95,7 @@ export function ProfileFieldSet({ groups, form }: ProfileFieldSetProps) {
                     rows={field.rows ?? 4}
                     placeholder={field.placeholder}
                     aria-invalid={hasError || undefined}
+                    aria-describedby={describedBy}
                     className="text-xs"
                     {...form.register(path)}
                   />
@@ -95,14 +105,17 @@ export function ProfileFieldSet({ groups, form }: ProfileFieldSetProps) {
                     type={field.type ?? "text"}
                     placeholder={field.placeholder}
                     aria-invalid={hasError || undefined}
+                    aria-describedby={describedBy}
                     className="text-xs"
                     {...form.register(path)}
                   />
                 )}
                 {field.description && !hasError && (
-                  <FieldDescription>{field.description}</FieldDescription>
+                  <FieldDescription id={descriptionId}>
+                    {field.description}
+                  </FieldDescription>
                 )}
-                {hasError && <FieldError>{message}</FieldError>}
+                {hasError && <FieldError id={errorId}>{message}</FieldError>}
               </Field>
             );
           })}

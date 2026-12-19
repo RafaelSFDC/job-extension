@@ -62,10 +62,22 @@ export const PERSISTABLE_RISK_LEVELS: ReadonlyArray<FieldDescriptor["riskLevel"]
 
 const MAX_VALUE_LENGTH = 2000;
 
+/**
+ * Independent of the sender's risk classification: even if a field is
+ * misclassified as low risk, an identifier, credential, payment, health or
+ * EEO label is never written to disk.
+ */
+const SENSITIVE_LABEL_PATTERN =
+  /(password|passcode|one[- ]?time|otp|security code|ssn|social security|passport|national id|tax id|driver'?s? licen[cs]e|\bbank\b|routing|iban|credit card|card number|cvv|cvc|date of birth|birth date|\bdob\b|gender|race|ethnicity|veteran|disability|marital|criminal)/i;
+
 function isPersistedRiskLevel(
   riskLevel: FieldDescriptor["riskLevel"],
 ): riskLevel is "low" | "medium" {
   return PERSISTABLE_RISK_LEVELS.includes(riskLevel);
+}
+
+function isSensitiveLabel(label: string) {
+  return SENSITIVE_LABEL_PATTERN.test(label);
 }
 
 /**
@@ -118,7 +130,16 @@ function openDatabase(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result;
+      // A future version bump in another context must not deadlock: close so
+      // the other context can upgrade, and force a reopen on next use.
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
     request.onerror = () => reject(request.error);
   });
 
@@ -139,16 +160,18 @@ function runTransaction<T>(
       new Promise<T>((resolve, reject) => {
         const transaction = db.transaction(ANSWERS_STORE, mode);
         const request = work(transaction.objectStore(ANSWERS_STORE));
+        let result: T;
 
-        request.onsuccess = () => resolve(request.result);
+        request.onsuccess = () => {
+          result = request.result;
+        };
         request.onerror = () => reject(request.error);
-        transaction.onabort = () => reject(transaction.error);
+        transaction.oncomplete = () => resolve(result);
+        transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () =>
+          reject(transaction.error ?? new Error("Storage transaction aborted"));
       }),
   );
-}
-
-function putRecord(record: AnswerRecord): Promise<unknown> {
-  return runTransaction("readwrite", (store) => store.put(record));
 }
 
 function getRecord(key: string): Promise<AnswerRecord | undefined> {
@@ -181,9 +204,11 @@ export async function getSiteAnswer(
 }
 
 /**
- * Writes an answer to both layers. The global copy is what stops a candidate
- * from starting from zero on every new company: an answer learned on one
- * application becomes available everywhere.
+ * Writes an answer to the site layer, and to the global layer only when the
+ * caller explicitly asks for it. The global copy is what stops a candidate
+ * from starting from zero on every new company, but it is also what could leak
+ * one site's values into another, so it is opt-in and never overwritten once
+ * it holds a different value.
  */
 export async function rememberAnswer(
   input: UpsertAnswerInput,
@@ -195,50 +220,70 @@ export async function rememberAnswer(
   const value = input.value.trim();
 
   if (!fieldKey || !value) return false;
+  if (isSensitiveLabel(`${input.label} ${fieldKey}`)) return false;
 
   const now = Date.now();
   const trimmedValue = value.slice(0, MAX_VALUE_LENGTH);
+  const siteScope = siteScopeKey(site);
 
   try {
-    const globalKey = globalRecordKey(fieldKey);
-    const existingGlobal = await getRecord(globalKey);
+    const db = await openDatabase();
 
-    await putRecord({
-      ...(existingGlobal ?? {
-        key: globalKey,
-        scope: "global",
-        usedOn: [],
-      }),
-      fieldKey,
-      label: input.label,
-      value: trimmedValue,
-      riskLevel: input.riskLevel,
-      source: input.source,
-      updatedAt: now,
-      lastUsedAt: now,
-      usedOn: dedupeUsedOn(existingGlobal?.usedOn, siteScopeKey(site)),
-    } as AnswerRecord);
+    return await new Promise<boolean>((resolve, reject) => {
+      const transaction = db.transaction(ANSWERS_STORE, "readwrite");
+      const store = transaction.objectStore(ANSWERS_STORE);
+      const globalKey = globalRecordKey(fieldKey);
+      const siteKey = siteRecordKey(site, fieldKey);
 
-    const siteKey = siteRecordKey(site, fieldKey);
-    const existingSite = await getRecord(siteKey);
+      const globalRequest = store.get(globalKey);
+      globalRequest.onsuccess = () => {
+        const existingGlobal = globalRequest.result as AnswerRecord | undefined;
 
-    await putRecord({
-      ...(existingSite ?? {
-        key: siteKey,
-        scope: "site",
-        usedOn: [],
-      }),
-      fieldKey,
-      label: input.label,
-      value: trimmedValue,
-      riskLevel: input.riskLevel,
-      source: input.source,
-      updatedAt: now,
-      lastUsedAt: now,
-      usedOn: [siteScopeKey(site)],
-    } as AnswerRecord);
+        if (input.scope === "global") {
+          const keepExisting = Boolean(
+            existingGlobal?.value && existingGlobal.value !== trimmedValue,
+          );
 
-    return true;
+          store.put({
+            ...(existingGlobal ?? {
+              key: globalKey,
+              scope: "global",
+              usedOn: [],
+            }),
+            fieldKey,
+            label: existingGlobal?.label ?? input.label,
+            value: keepExisting ? existingGlobal!.value : trimmedValue,
+            riskLevel: existingGlobal?.riskLevel ?? input.riskLevel,
+            source: existingGlobal?.source ?? input.source,
+            updatedAt: keepExisting ? existingGlobal!.updatedAt : now,
+            lastUsedAt: now,
+            usedOn: dedupeUsedOn(existingGlobal?.usedOn, siteScope),
+          } as AnswerRecord);
+        }
+
+        const siteRequest = store.get(siteKey);
+        siteRequest.onsuccess = () => {
+          const existingSite = siteRequest.result as AnswerRecord | undefined;
+
+          store.put({
+            ...(existingSite ?? { key: siteKey, scope: "site", usedOn: [] }),
+            fieldKey,
+            label: input.label,
+            value: trimmedValue,
+            riskLevel: input.riskLevel,
+            source: input.source,
+            updatedAt: now,
+            lastUsedAt: now,
+            usedOn: [siteScope],
+          } as AnswerRecord);
+        };
+      };
+
+      transaction.oncomplete = () => resolve(true);
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () =>
+        reject(transaction.error ?? new Error("Storage transaction aborted"));
+    });
   } catch {
     return false;
   }
@@ -257,11 +302,12 @@ export async function listAnswers(): Promise<AnswerRecord[]> {
   }
 }
 
-export async function deleteAnswer(key: string): Promise<void> {
+export async function deleteAnswer(key: string): Promise<boolean> {
   try {
     await runTransaction("readwrite", (store) => store.delete(key));
+    return true;
   } catch {
-    // Nothing to do if the store is unavailable.
+    return false;
   }
 }
 
@@ -269,23 +315,25 @@ export async function deleteAnswer(key: string): Promise<void> {
  * Removes a global answer and every site copy derived from it, so the data
  * view can offer a single "forget this field" action.
  */
-export async function forgetField(fieldKey: string): Promise<void> {
+export async function forgetField(fieldKey: string): Promise<boolean> {
   try {
     const records = await getAllRecords();
-    await Promise.all(
+    const results = await Promise.all(
       records
         .filter((record) => record.fieldKey === fieldKey)
         .map((record) => deleteAnswer(record.key)),
     );
+    return results.every(Boolean);
   } catch {
-    // Nothing to do if the store is unavailable.
+    return false;
   }
 }
 
-export async function clearAnswers(): Promise<void> {
+export async function clearAnswers(): Promise<boolean> {
   try {
     await runTransaction("readwrite", (store) => store.clear());
+    return true;
   } catch {
-    // Nothing to do if the store is unavailable.
+    return false;
   }
 }

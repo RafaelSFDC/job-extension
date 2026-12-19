@@ -3,11 +3,12 @@ import type { FieldValues, UseFormReturn } from "react-hook-form";
 
 import {
   applyFieldValue,
-  getActiveTabId,
+  getActiveTab,
+  getTab,
   highlightFieldOnPage,
   normalizeDomain,
   rememberAnswers,
-  scanActivePage,
+  scanTabPage,
   sendRuntimeMessage,
   type FillFormResponse,
   type GenerateProfileResponse,
@@ -42,10 +43,25 @@ export type ReviewSummary = {
   siteUrl: string;
   ats: string;
   totalFieldsDetected: number;
+  /** The tab that was analyzed; apply/highlight must target it, not "whatever is active now". */
+  tabId: number;
 };
 
 function toErrorMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
+}
+
+function pageIdentity(url?: string) {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    // Ignore query/hash and a trailing slash so cosmetic URL differences do
+    // not block a legitimate apply.
+    const path = parsed.pathname.replace(/\/+$/, "") || "/";
+    return `${parsed.origin}${path}`;
+  } catch {
+    return url;
+  }
 }
 
 function collectDirtyProfileKeys(
@@ -69,12 +85,22 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
   useEffect(() => {
     let cancelled = false;
 
-    getStorageState().then((state) => {
-      if (cancelled) return;
-      setStorageState(state);
-      form.reset(mapStateToFormValues(state) as unknown as TFieldValues);
-      setIsHydrated(true);
-    });
+    getStorageState()
+      .then((state) => {
+        if (cancelled) return;
+        setStorageState(state);
+        form.reset(mapStateToFormValues(state) as unknown as TFieldValues);
+        setIsHydrated(true);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        toast.add({
+          title: toErrorMessage(error, "Failed to load your saved settings."),
+          type: "error",
+        });
+        // Unblock the UI instead of leaving it on skeletons forever.
+        setIsHydrated(true);
+      });
 
     return () => {
       cancelled = true;
@@ -88,6 +114,12 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
       generatedAt: string | null,
       history: SiteHistoryEntry[],
     ) => {
+      if (!storageState) {
+        throw new Error(
+          "Your saved settings could not be loaded. Reload the page and try again.",
+        );
+      }
+
       const nextState: AppStorageState = {
         version: 1,
         settings: {
@@ -102,7 +134,7 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
       await saveStorageState(nextState);
       setStorageState(nextState);
     },
-    [],
+    [storageState],
   );
 
   const saveProfile = useCallback(
@@ -164,17 +196,26 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
         });
       }
 
+      // Never show stale suggestions from a previous page/run.
+      setReviewSuggestions([]);
+      setReviewSummary(null);
       setIsAnalyzing(true);
 
       try {
-        const scanResponse = await scanActivePage();
+        const tab = await getActiveTab();
+        if (!tab.id) throw new Error("No active tab found.");
+        const tabId = tab.id;
+        const scanResponse = await scanTabPage(tabId);
 
         if (!scanResponse?.fields?.length) {
           toast.add({ title: "No form fields detected on this page.", type: "error" });
           return;
         }
 
-        const domain = normalizeDomain(scanResponse.siteUrl);
+        // If the top frame could not report its URL, the tab URL is the
+        // authoritative fallback (same page, always the top document).
+        const siteUrl = scanResponse.siteUrl || tab.url || "";
+        const domain = normalizeDomain(siteUrl);
         const siteHistory = storageState?.history.find(
           (entry) => entry.key === `${domain}::${scanResponse.ats}`,
         );
@@ -185,7 +226,7 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
             fields: scanResponse.fields,
             jobDescription: scanResponse.jobDescription,
             pageTitle: scanResponse.pageTitle,
-            siteUrl: scanResponse.siteUrl,
+            siteUrl,
             ats: scanResponse.ats,
             profile: buildCandidateProfile(
               currentValues,
@@ -211,9 +252,10 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
         if (!suggestions.length) {
           setReviewSummary({
             pageTitle: scanResponse.pageTitle,
-            siteUrl: scanResponse.siteUrl,
+            siteUrl,
             ats: scanResponse.ats,
             totalFieldsDetected: scanResponse.fields.length,
+            tabId,
           });
           setReviewSuggestions([]);
           toast.add({
@@ -232,9 +274,10 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
 
         setReviewSummary({
           pageTitle: scanResponse.pageTitle,
-          siteUrl: scanResponse.siteUrl,
+          siteUrl,
           ats: scanResponse.ats,
           totalFieldsDetected: scanResponse.fields.length,
+          tabId,
         });
         setReviewSuggestions(
           suggestions.map((suggestion) => ({
@@ -283,7 +326,26 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
       setIsApplying(true);
 
       try {
-        const tabId = await getActiveTabId();
+        // Apply to the tab that was analyzed, and only if it still shows the
+        // same page. Otherwise values could land on an unrelated site.
+        const summary = reviewSummary;
+        const tab = await getTab(summary.tabId);
+        // tab.url is only readable while the tab has an activeTab grant; when
+        // it is unavailable we still target the analyzed tab id.
+        const pageChanged =
+          !tab ||
+          (tab.url && pageIdentity(tab.url) !== pageIdentity(summary.siteUrl));
+
+        if (pageChanged) {
+          toast.add({
+            title: "The page changed since the analysis.",
+            description: "Run the analysis again on the current tab.",
+            type: "error",
+          });
+          return;
+        }
+
+        const tabId = summary.tabId;
         // allSettled so one navigation mid-run cannot abort the other fields.
         const settled = await Promise.allSettled(
           filtered.map(async (suggestion) => {
@@ -323,7 +385,26 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
           }));
 
         if (learned.length) {
-          await rememberAnswers(reviewSummary.siteUrl, reviewSummary.ats, learned);
+          // Memory is a side effect: its failure must not abort history or
+          // turn a successful fill into "Failed to apply suggestions."
+          try {
+            const memoryResponse = await rememberAnswers(
+              reviewSummary.siteUrl,
+              reviewSummary.ats,
+              learned,
+            );
+            if (!memoryResponse?.success) {
+              toast.add({
+                title: "Answers could not be remembered this time.",
+                type: "warning",
+              });
+            }
+          } catch {
+            toast.add({
+              title: "Answers could not be remembered this time.",
+              type: "warning",
+            });
+          }
         }
 
         const entry: SiteHistoryEntry = {
@@ -454,24 +535,52 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
     [],
   );
 
-  const focusFieldOnPage = useCallback(async (fieldId: string) => {
-    try {
-      const tabId = await getActiveTabId();
-      await highlightFieldOnPage(tabId, fieldId);
-    } catch {
-      // Highlighting is best-effort.
-    }
-  }, []);
+  const focusFieldOnPage = useCallback(
+    async (fieldId: string) => {
+      const tabId = reviewSummary?.tabId;
+      if (!tabId) return;
+
+      try {
+        await highlightFieldOnPage(tabId, fieldId);
+      } catch {
+        // Highlighting is best-effort.
+      }
+    },
+    [reviewSummary?.tabId],
+  );
 
   const unlockOverrides = useCallback(async () => {
     if (!storageState) return;
-    await persist(
-      form.getValues() as unknown as ProfileFormValues,
-      [],
-      storageState.profile.generatedAt ?? null,
-      storageState.history ?? [],
-    );
-    toast.add({ title: "Manual locks cleared.", type: "success" });
+
+    try {
+      const current = form.getValues() as unknown as ProfileFormValues;
+      const values: ProfileFormValues = {
+        ...current,
+        // Clearing locks while the switch stays on would silently re-lock
+        // every dirty field on the next save.
+        preferManualOverrides: false,
+        structuredProfile: {
+          ...current.structuredProfile,
+          linkedin: current.structuredProfile.linkedin || current.rawSources.linkedin,
+          github: current.structuredProfile.github || current.rawSources.github,
+          portfolio: current.structuredProfile.portfolio || current.rawSources.portfolio,
+        },
+      };
+
+      await persist(
+        values,
+        [],
+        storageState.profile.generatedAt ?? null,
+        storageState.history ?? [],
+      );
+      form.reset(values as unknown as TFieldValues);
+      toast.add({ title: "Manual locks cleared.", type: "success" });
+    } catch (error) {
+      toast.add({
+        title: toErrorMessage(error, "Failed to clear manual locks."),
+        type: "error",
+      });
+    }
   }, [form, persist, storageState]);
 
   const approvedCount = useMemo(

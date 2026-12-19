@@ -41,7 +41,9 @@ export function ProfileCompleteness({ sections }: ProfileCompletenessProps) {
               />
             )}
             <span className="min-w-0 flex-1 truncate text-xs font-medium">{section.label}</span>
-            <span className="sr-only">{section.hint}</span>
+            <span className="sr-only">
+              {section.done ? "Completed" : "Missing"}. {section.hint}
+            </span>
           </li>
         ))}
       </ul>

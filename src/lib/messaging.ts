@@ -27,7 +27,25 @@ export type RememberAnswersResponse = {
   skipped: number;
 };
 
-function getActiveTab(): Promise<chrome.tabs.Tab> {
+const RUNTIME_MESSAGE_TIMEOUT_MS = 120_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+export function getActiveTab(): Promise<chrome.tabs.Tab> {
   return new Promise((resolve, reject) => {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       if (chrome.runtime.lastError) {
@@ -47,54 +65,55 @@ function getActiveTab(): Promise<chrome.tabs.Tab> {
   });
 }
 
-export async function getActiveTabId(): Promise<number> {
-  const tab = await getActiveTab();
-  return tab.id!;
-}
-
-export function sendMessageToTab<TResponse>(tabId: number, message: unknown) {
-  return new Promise<TResponse>((resolve, reject) => {
-    chrome.tabs.sendMessage(tabId, message, (response: TResponse) => {
+export function getTab(tabId: number): Promise<chrome.tabs.Tab | null> {
+  return new Promise((resolve) => {
+    chrome.tabs.get(tabId, (tab) => {
       if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
+        // A closed tab is an expected outcome, not a transport failure.
+        resolve(null);
         return;
       }
 
-      resolve(response);
+      resolve(tab ?? null);
     });
   });
 }
 
 export function sendRuntimeMessage<TResponse>(message: unknown) {
-  return new Promise<TResponse>((resolve, reject) => {
-    chrome.runtime.sendMessage(message, (response: TResponse) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-        return;
-      }
+  return withTimeout(
+    new Promise<TResponse>((resolve, reject) => {
+      chrome.runtime.sendMessage(message, (response: TResponse) => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
 
-      resolve(response);
-    });
-  });
-}
-
-export function scanActivePage(): Promise<ScanFieldsResponse> {
-  return getActiveTabId().then((tabId) =>
-    sendMessageToTab<ScanFieldsResponse>(tabId, { action: "SCAN_FOR_FIELDS" }),
+        resolve(response);
+      });
+    }),
+    RUNTIME_MESSAGE_TIMEOUT_MS,
+    "The extension backend did not respond in time.",
   );
 }
 
+export function scanTabPage(tabId: number): Promise<ScanFieldsResponse> {
+  return sendRuntimeMessage<ScanFieldsResponse>({
+    action: "SCAN_ALL_FRAMES",
+    payload: { tabId },
+  });
+}
+
 export function applyFieldValue(tabId: number, fieldId: string, value: string) {
-  return sendMessageToTab<{ success: boolean }>(tabId, {
-    action: "SET_FIELD_VALUE",
-    payload: { fieldId, value },
+  return sendRuntimeMessage<{ success: boolean }>({
+    action: "APPLY_FIELD_VALUE",
+    payload: { tabId, fieldId, value },
   });
 }
 
 export function highlightFieldOnPage(tabId: number, fieldId: string) {
-  return sendMessageToTab(tabId, {
-    action: "HIGHLIGHT_FIELD",
-    payload: { fieldId },
+  return sendRuntimeMessage<{ success: boolean }>({
+    action: "HIGHLIGHT_FIELD_ON_PAGE",
+    payload: { tabId, fieldId },
   });
 }
 
@@ -106,10 +125,11 @@ export function rememberAnswers(
     value: string;
     riskLevel: "low" | "medium" | "high";
   }>,
+  scope: "global" | "site" = "global",
 ) {
   return sendRuntimeMessage<RememberAnswersResponse>({
     action: "REMEMBER_ANSWERS",
-    payload: { siteUrl, ats, answers },
+    payload: { siteUrl, ats, scope, answers },
   });
 }
 

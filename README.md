@@ -377,7 +377,7 @@ There is no backend, no remote sync, and no telemetry pipeline in this version.
 
 If you want to audit the prompt flow, start here:
 
-- [src/background/index.ts](C:/Users/Win/Documents/GitHub/job-extension/src/background/index.ts)
+- [src/background/index.ts](src/background/index.ts)
 
 ## Current Compatibility Targets
 
