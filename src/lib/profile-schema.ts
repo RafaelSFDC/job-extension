@@ -1,27 +1,58 @@
 import * as z from "zod";
 
-import { DEFAULT_APP_STATE, DEFAULT_MODEL } from "./types";
+import {
+  DEFAULT_APP_STATE,
+  DEFAULT_MODEL,
+  SUPPORTED_MODEL_IDS,
+} from "./types";
 import type { AppStorageState, StructuredProfileKey } from "./types";
 
+// http(s) only: z.url alone would accept javascript:/mailto: links.
+const optionalUrl = z
+  .union([
+    z.literal(""),
+    z.url({
+      protocol: /^https?$/,
+      error: "Enter a full URL starting with http:// or https://",
+    }),
+  ])
+  .default("");
+
 export const profileSchema = z.object({
-  apiKey: z.string().default(""),
-  model: z.string().min(1, "Pick a model").default(DEFAULT_MODEL),
+  apiKey: z.string().trim().default(""),
+  // Kept as string (not enum) so the form value type stays simple; unknown
+  // stored models fall back instead of blocking the form.
+  model: z
+    .string()
+    .refine(
+      (value) => (SUPPORTED_MODEL_IDS as readonly string[]).includes(value),
+      "Pick a supported model",
+    )
+    .catch(DEFAULT_MODEL)
+    .default(DEFAULT_MODEL),
   customPrompt: z.string().default(""),
   preferManualOverrides: z.boolean().default(true),
   rawSources: z.object({
     resume: z.string().default(""),
-    linkedin: z.string().default(""),
-    github: z.string().default(""),
-    portfolio: z.string().default(""),
+    linkedin: optionalUrl,
+    github: optionalUrl,
+    portfolio: optionalUrl,
     notes: z.string().default(""),
   }),
   structuredProfile: z.object({
     fullName: z.string().default(""),
-    email: z.union([z.literal(""), z.email("Invalid email")]).default(""),
+    email: z
+      .string()
+      .trim()
+      .default("")
+      .refine(
+        (value) => value === "" || z.email().safeParse(value).success,
+        "Invalid email",
+      ),
     phone: z.string().default(""),
-    linkedin: z.string().default(""),
-    github: z.string().default(""),
-    portfolio: z.string().default(""),
+    linkedin: optionalUrl,
+    github: optionalUrl,
+    portfolio: optionalUrl,
     city: z.string().default(""),
     state: z.string().default(""),
     country: z.string().default(""),

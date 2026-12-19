@@ -1379,17 +1379,84 @@ function detectATSProvider() {
     }
   };
 
+  // Substring selectors like [src*='lever.co'] also match clever.com, so
+  // compare the parsed iframe host instead.
+  const hasIframeHost = (domain: string) => {
+    try {
+      return Array.from(document.querySelectorAll("iframe[src]")).some((frame) => {
+        try {
+          const src = frame.getAttribute("src") ?? "";
+          const hostname = new URL(src, frame.baseURI).hostname.toLowerCase();
+          return hostMatches(hostname, domain);
+        } catch {
+          return false;
+        }
+      });
+    } catch {
+      return false;
+    }
+  };
+
   if (hostMatches(host, "myworkdayjobs.com") || hostMatches(host, "workday.com")) {
     return "workday";
   }
-  if (hostMatches(host, "greenhouse.io") || has("iframe[src*='boards.greenhouse.io']")) {
+  if (hostMatches(host, "greenhouse.io") || hasIframeHost("greenhouse.io")) {
     return "greenhouse";
   }
-  if (hostMatches(host, "lever.co") || has("#apply-form")) {
+  if (hostMatches(host, "lever.co") || hasIframeHost("lever.co") || has("#apply-form")) {
     return "lever";
   }
-  if (hostMatches(host, "ashbyhq.com") || has("iframe[src*='ashbyhq.com']")) {
+  if (hostMatches(host, "ashbyhq.com") || hasIframeHost("ashbyhq.com")) {
     return "ashby";
+  }
+  if (hostMatches(host, "smartrecruiters.com") || hasIframeHost("smartrecruiters.com")) {
+    return "smartrecruiters";
+  }
+  if (hostMatches(host, "workable.com") || hasIframeHost("workable.com")) {
+    return "workable";
+  }
+  if (hostMatches(host, "icims.com") || hasIframeHost("icims.com")) {
+    return "icims";
+  }
+  if (hostMatches(host, "taleo.net") || hasIframeHost("taleo.net")) {
+    return "taleo";
+  }
+  if (
+    hostMatches(host, "successfactors.com") ||
+    hostMatches(host, "successfactors.eu") ||
+    hostMatches(host, "sapsf.eu")
+  ) {
+    return "successfactors";
+  }
+  if (hostMatches(host, "bamboohr.com")) {
+    return "bamboohr";
+  }
+  if (hostMatches(host, "jobvite.com")) {
+    return "jobvite";
+  }
+  if (hostMatches(host, "personio.de") || hostMatches(host, "personio.com")) {
+    return "personio";
+  }
+  if (hostMatches(host, "teamtailor.com")) {
+    return "teamtailor";
+  }
+  if (hostMatches(host, "recruitee.com")) {
+    return "recruitee";
+  }
+  if (hostMatches(host, "breezy.hr")) {
+    return "breezy";
+  }
+  if (hostMatches(host, "jazzhr.com")) {
+    return "jazzhr";
+  }
+  if (hostMatches(host, "comeet.com")) {
+    return "comeet";
+  }
+  if (hostMatches(host, "pinpointhq.com")) {
+    return "pinpoint";
+  }
+  if (hostMatches(host, "rippling.com")) {
+    return "rippling";
   }
 
   return "generic";

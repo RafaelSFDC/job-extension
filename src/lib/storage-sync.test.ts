@@ -6,14 +6,13 @@ type ChangeRecord = Record<string, { oldValue?: unknown; newValue?: unknown }>;
 type ChangeListener = (changes: ChangeRecord, areaName: string) => void;
 
 /**
- * Minimal in-memory chrome.storage.local mock with asynchronous callbacks,
- * which is what makes interleaving observable.
+ * Minimal in-memory chrome.storage mock with asynchronous callbacks, which is
+ * what makes interleaving observable.
  */
 function installChromeStorageMock() {
-  const data: Record<string, unknown> = {};
   const listeners: ChangeListener[] = [];
 
-  const storageArea = {
+  const createArea = (data: Record<string, unknown>, areaName: string) => ({
     get(keys: string[], callback: (result: Record<string, unknown>) => void) {
       setTimeout(() => {
         const result: Record<string, unknown> = {};
@@ -31,7 +30,7 @@ function installChromeStorageMock() {
           data[key] = value;
         }
         callback();
-        for (const listener of listeners) listener(changes, "local");
+        for (const listener of listeners) listener(changes, areaName);
       }, 5);
     },
     remove(keys: string[], callback: () => void) {
@@ -40,11 +39,15 @@ function installChromeStorageMock() {
         callback();
       }, 5);
     },
-  };
+  });
+
+  const localData: Record<string, unknown> = {};
+  const sessionData: Record<string, unknown> = {};
 
   (globalThis as unknown as { chrome: unknown }).chrome = {
     storage: {
-      local: storageArea,
+      local: createArea(localData, "local"),
+      session: createArea(sessionData, "session"),
       onChanged: {
         addListener: (listener: ChangeListener) => listeners.push(listener),
         removeListener: (listener: ChangeListener) => {
@@ -54,7 +57,12 @@ function installChromeStorageMock() {
       },
     },
     runtime: { lastError: undefined },
+    tabs: {
+      onRemoved: { addListener: () => {}, removeListener: () => {} },
+    },
   };
+
+  return { localData, sessionData };
 }
 
 function historyEntry(key: string): SiteHistoryEntry {
@@ -71,10 +79,15 @@ function historyEntry(key: string): SiteHistoryEntry {
   };
 }
 
+let mockData: {
+  localData: Record<string, unknown>;
+  sessionData: Record<string, unknown>;
+};
+
 describe("storage synchronization with a chrome mock", () => {
   beforeEach(() => {
     vi.resetModules();
-    installChromeStorageMock();
+    mockData = installChromeStorageMock();
   });
 
   afterEach(() => {
@@ -102,19 +115,26 @@ describe("storage synchronization with a chrome mock", () => {
     expect(final.history.map((entry) => entry.key)).toEqual(["first", "second"]);
   });
 
-  it("notifies subscribers when another context writes", async () => {
+  it("notifies subscribers with the merged state when another context writes", async () => {
     const { saveStorageState, subscribeStorageState } = await import("./storage");
 
-    const received: unknown[] = [];
-    const unsubscribe = subscribeStorageState((state) => received.push(state));
+    const received: Array<{ history: unknown[]; settings: { apiKey: string } }> = [];
+    const unsubscribe = subscribeStorageState((state) =>
+      received.push(state as (typeof received)[number]),
+    );
 
     await saveStorageState({
       ...DEFAULT_APP_STATE,
+      settings: { ...DEFAULT_APP_STATE.settings, apiKey: "secret-key" },
       history: [historyEntry("external")],
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Local and session writes each notify; the last state must be merged.
+    await new Promise((resolve) => setTimeout(resolve, 80));
 
-    expect(received).toHaveLength(1);
+    expect(received.length).toBeGreaterThanOrEqual(1);
+    const last = received[received.length - 1];
+    expect(last.history).toHaveLength(1);
+    expect(last.settings.apiKey).toBe("secret-key");
     unsubscribe();
   });
 
@@ -129,5 +149,27 @@ describe("storage synchronization with a chrome mock", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
 
     expect(received).toHaveLength(0);
+  });
+
+  it("keeps the API key out of local storage when session storage exists", async () => {
+    const { getStorageState, saveStorageState } = await import("./storage");
+
+    await saveStorageState({
+      ...DEFAULT_APP_STATE,
+      settings: {
+        ...DEFAULT_APP_STATE.settings,
+        apiKey: "secret-key",
+      },
+    });
+
+    const persistedLocal = mockData.localData.appState as {
+      settings: { apiKey: string };
+    };
+    expect(persistedLocal.settings.apiKey).toBe("");
+    expect(mockData.sessionData.apiKey).toBe("secret-key");
+
+    // Read back through the public API: the key is transparently restored.
+    const state = await getStorageState();
+    expect(state.settings.apiKey).toBe("secret-key");
   });
 });

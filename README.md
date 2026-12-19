@@ -322,6 +322,7 @@ npm run build
 
 ```bash
 npm run lint
+npm test
 npm run build
 ```
 
@@ -368,6 +369,10 @@ This project is intentionally local-first.
 - manual override locks
 - UI state
 - site history
+- learned answers (IndexedDB, scoped per site unless promoted)
+- Gemini API key in `chrome.storage.session` when available, so it is cleared
+  when Chrome exits instead of staying in plaintext on disk; on browsers
+  without session storage it falls back to `chrome.storage.local`
 
 ### Sent externally
 
@@ -387,6 +392,21 @@ Initial compatibility focus:
 - Lever
 - Workday
 - Ashby
+- SmartRecruiters
+- Workable
+- iCIMS
+- Taleo
+- SuccessFactors
+- BambooHR
+- Jobvite
+- Personio
+- Teamtailor
+- Recruitee
+- Breezy
+- JazzHR
+- Comeet
+- Pinpoint
+- Rippling
 - generic form fallback
 
 The extension already includes provider-aware detection, but this is still an evolving area and real-world form variance is expected.
@@ -435,11 +455,9 @@ When opening an issue or PR, the most helpful context is:
 
 - Manifest version: Chrome Extension MV3
 - UI runtime: in-page floating widget
-- Storage: `chrome.storage.local`
-- AI provider: Gemini API
+- Storage: `chrome.storage.local` for profile and settings, `chrome.storage.session` for the API key and the in-progress review, IndexedDB for learned answers
+- AI provider: Gemini API (`@google/genai`)
 
 ## License
 
-This repository does not currently declare a license.
-
-If you plan to distribute or accept broader community contributions, adding a proper license file should be one of the next steps.
+MIT - see [LICENSE](LICENSE).

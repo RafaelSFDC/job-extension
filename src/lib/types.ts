@@ -109,6 +109,12 @@ export type AppStorageState = {
 
 export const DEFAULT_MODEL = "gemini-2.5-flash";
 
+export const SUPPORTED_MODEL_IDS = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-pro",
+] as const;
+
 export const PROFILE_KEYS: StructuredProfileKey[] = [
   "fullName",
   "email",

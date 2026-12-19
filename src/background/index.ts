@@ -1,4 +1,4 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { GoogleGenAI } from "@google/genai";
 import {
   DEFAULT_MODEL,
   PROFILE_KEYS,
@@ -22,6 +22,7 @@ import {
   type ScanFieldsResponse,
 } from "../lib/messaging";
 import { attachReviewSessionCleanup } from "../lib/review-session";
+import { mergeFrameScans, parseFrameFieldId } from "../lib/frames";
 
 type FillFormRequest = {
   action?: string;
@@ -185,13 +186,6 @@ async function resolveFrameIds(tabId: number): Promise<number[]> {
   return [...(frames?.size ? frames : new Set([0]))].sort((a, b) => a - b);
 }
 
-function parseFrameFieldId(fieldId: string) {
-  const match = /^f(\d+):(.*)$/.exec(fieldId);
-  if (!match) return { frameId: 0, localId: fieldId };
-
-  return { frameId: Number(match[1]), localId: match[2] };
-}
-
 async function handleScanAllFrames(tabId: number): Promise<ScanFieldsResponse> {
   const frameIds = await resolveFrameIds(tabId);
 
@@ -214,25 +208,7 @@ async function handleScanAllFrames(tabId: number): Promise<ScanFieldsResponse> {
     }),
   );
 
-  // Metadata must come from the top document. Falling back to a subframe
-  // would key history/memory to an iframe's domain and block apply.
-  const metadata = responses.find((entry) => entry.frameId === 0)?.response;
-
-  const fields = responses.flatMap(({ frameId, response }) =>
-    (response?.fields ?? []).map((field) => ({
-      ...field,
-      // Frame-scoped ids stay unique across frames and route back on apply.
-      id: `f${frameId}:${field.id}`,
-    })),
-  );
-
-  return {
-    fields,
-    jobDescription: metadata?.jobDescription ?? "",
-    pageTitle: metadata?.pageTitle ?? "",
-    siteUrl: metadata?.siteUrl ?? "",
-    ats: metadata?.ats ?? "generic",
-  };
+  return mergeFrameScans(responses);
 }
 
 async function handleApplyFieldValue(
@@ -563,14 +539,8 @@ async function buildAISuggestions(
 ) {
   const { profile, settings, jobDescription, pageTitle, siteUrl, ats, mode } = input;
 
-  const genAI = new GoogleGenerativeAI(settings.apiKey);
-  const model = genAI.getGenerativeModel({
-    model: settings.model || DEFAULT_MODEL,
-    generationConfig: {
-      temperature: 0.2,
-      responseMimeType: "application/json",
-    },
-  });
+  const ai = new GoogleGenAI({ apiKey: settings.apiKey });
+  const modelId = settings.model || DEFAULT_MODEL;
 
   const categories = new Map<SuggestionCategory, FieldDescriptor[]>();
   for (const field of fields) {
@@ -590,7 +560,7 @@ async function buildAISuggestions(
         mode,
       });
 
-      const rawItems = await requestCategoryItems(model, prompt);
+      const rawItems = await requestCategoryItems(ai, modelId, prompt);
 
       return rawItems.flatMap((item) => {
         const fieldId = typeof item.fieldId === "string" ? item.fieldId : "";
@@ -633,16 +603,24 @@ async function buildAISuggestions(
 }
 
 async function requestCategoryItems(
-  model: ReturnType<GoogleGenerativeAI["getGenerativeModel"]>,
+  ai: GoogleGenAI,
+  modelId: string,
   prompt: string,
 ): Promise<Array<Record<string, unknown>>> {
-  const result = await withTimeout(
-    model.generateContent(prompt),
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model: modelId,
+      contents: prompt,
+      config: {
+        temperature: 0.2,
+        responseMimeType: "application/json",
+      },
+    }),
     AI_REQUEST_TIMEOUT_MS,
     "Gemini request timed out.",
   );
-  const response = await result.response;
-  return parseItemsFromText(response.text());
+
+  return parseItemsFromText(response.text ?? "");
 }
 
 function parseItemsFromText(rawText: string): Array<Record<string, unknown>> {
@@ -1123,14 +1101,7 @@ async function handleGenerateProfile(
   }
 
   try {
-    const genAI = new GoogleGenerativeAI(settings.apiKey);
-    const profileModel = genAI.getGenerativeModel({
-      model: settings.model || DEFAULT_MODEL,
-      generationConfig: {
-        temperature: 0.2,
-        responseMimeType: "application/json",
-      },
-    });
+    const ai = new GoogleGenAI({ apiKey: settings.apiKey });
 
     const prompt = `
       You are an expert recruiting profile parser.
@@ -1176,13 +1147,19 @@ async function handleGenerateProfile(
       ${settings.customPrompt ? `8. Additional user instructions:\n${settings.customPrompt}` : ""}
     `;
 
-    const result = await withTimeout(
-      profileModel.generateContent(prompt),
+    const response = await withTimeout(
+      ai.models.generateContent({
+        model: settings.model || DEFAULT_MODEL,
+        contents: prompt,
+        config: {
+          temperature: 0.2,
+          responseMimeType: "application/json",
+        },
+      }),
       AI_REQUEST_TIMEOUT_MS,
       "Gemini request timed out.",
     );
-    const response = await result.response;
-    const text = response.text().trim();
+    const text = (response.text ?? "").trim();
     const jsonMatch = text.match(/\{[\s\S]*\}/);
 
     if (!jsonMatch) {

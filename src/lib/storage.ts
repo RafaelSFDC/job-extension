@@ -136,14 +136,55 @@ function migrateLegacyState(result: Record<string, unknown>): AppStorageState {
 }
 
 const storage = globalThis.chrome?.storage?.local;
+const API_KEY_SESSION_KEY = "apiKey";
 
-export function getStorageState(): Promise<AppStorageState> {
-  return new Promise((resolve, reject) => {
-    if (!storage) {
-      resolve(cloneDefaultState());
-      return;
+function sessionStorageArea(): chrome.storage.StorageArea | null {
+  try {
+    return globalThis.chrome?.storage?.session ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readSessionApiKey(): Promise<string | null> {
+  const area = sessionStorageArea();
+  if (!area) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    try {
+      area.get([API_KEY_SESSION_KEY], (result) => {
+        void chrome.runtime.lastError;
+        resolve(
+          typeof result?.[API_KEY_SESSION_KEY] === "string"
+            ? (result[API_KEY_SESSION_KEY] as string)
+            : null,
+        );
+      });
+    } catch {
+      resolve(null);
     }
+  });
+}
 
+function writeSessionApiKey(apiKey: string): Promise<boolean> {
+  const area = sessionStorageArea();
+  if (!area) return Promise.resolve(false);
+
+  return new Promise((resolve) => {
+    try {
+      area.set({ [API_KEY_SESSION_KEY]: apiKey }, () => {
+        resolve(!chrome.runtime.lastError);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function getStorageState(): Promise<AppStorageState> {
+  if (!storage) return cloneDefaultState();
+
+  const localState = await new Promise<AppStorageState>((resolve, reject) => {
     storage.get(LEGACY_KEYS, (result) => {
       if (chrome.runtime.lastError) {
         reject(new Error(chrome.runtime.lastError.message ?? "Failed to read storage."));
@@ -157,6 +198,15 @@ export function getStorageState(): Promise<AppStorageState> {
       }
     });
   });
+
+  // The API key is kept in session storage when available.
+  const sessionApiKey = await readSessionApiKey();
+  if (sessionApiKey === null) return localState;
+
+  return {
+    ...localState,
+    settings: { ...localState.settings, apiKey: sessionApiKey },
+  };
 }
 
 let writeQueue: Promise<unknown> = Promise.resolve();
@@ -213,27 +263,39 @@ export function subscribeStorageState(
     changes: Record<string, chrome.storage.StorageChange>,
     areaName: string,
   ) => {
-    if (areaName !== "local") return;
+    // Re-read the merged state for both areas: the API key lives in session
+    // storage, so a local change alone would look like an empty key.
+    const relevant =
+      (areaName === "local" && changes[APP_STATE_KEY]) ||
+      (areaName === "session" && changes[API_KEY_SESSION_KEY]);
 
-    const change = changes[APP_STATE_KEY];
-    if (!change?.newValue) return;
+    if (!relevant) return;
 
-    try {
-      listener(migrateLegacyState({ [APP_STATE_KEY]: change.newValue }));
-    } catch {
-      // Ignore malformed external state.
-    }
+    getStorageState()
+      .then(listener)
+      .catch(() => {
+        // Ignore read failures in the notification path.
+      });
   };
 
   onChanged.addListener(handler);
   return () => onChanged.removeListener(handler);
 }
 
-export function saveStorageState(state: AppStorageState): Promise<void> {
+export async function saveStorageState(state: AppStorageState): Promise<void> {
+  // Write the session copy first: if it fails, the key stays in local storage
+  // instead of being lost between the two writes.
+  const hasSessionStorage = sessionStorageArea() !== null;
+  const sessionWriteSucceeded = hasSessionStorage
+    ? await writeSessionApiKey(state.settings.apiKey)
+    : false;
+
   const normalizedState: AppStorageState = {
     version: 1,
     settings: {
-      apiKey: state.settings.apiKey,
+      // With session storage the key never touches disk: it is cleared when
+      // the browser exits (and must be re-entered).
+      apiKey: sessionWriteSucceeded ? "" : state.settings.apiKey,
       model: state.settings.model || DEFAULT_MODEL,
       customPrompt: state.settings.customPrompt,
     },
@@ -241,31 +303,23 @@ export function saveStorageState(state: AppStorageState): Promise<void> {
     history: normalizeHistory(state.history),
   };
 
-  return new Promise((resolve, reject) => {
-    if (!storage) {
-      resolve();
-      return;
-    }
+  if (!storage) return;
 
-    storage.set(
-      {
-        [APP_STATE_KEY]: normalizedState,
-      },
-      () => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message ?? "Failed to write storage."));
-          return;
-        }
+  await new Promise<void>((resolve, reject) => {
+    storage.set({ [APP_STATE_KEY]: normalizedState }, () => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message ?? "Failed to write storage."));
+        return;
+      }
 
-        // The legacy keys hold stale copies of the API key and resume.
-        storage.remove(
-          LEGACY_KEYS.filter((key) => key !== APP_STATE_KEY),
-          () => {
-            void chrome.runtime.lastError;
-            resolve();
-          },
-        );
-      },
-    );
+      // The legacy keys hold stale copies of the API key and resume.
+      storage.remove(
+        LEGACY_KEYS.filter((key) => key !== APP_STATE_KEY),
+        () => {
+          void chrome.runtime.lastError;
+          resolve();
+        },
+      );
+    });
   });
 }

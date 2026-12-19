@@ -5,7 +5,7 @@ import {
   mapStateToFormValues,
   profileSchema,
 } from "./profile-schema";
-import { DEFAULT_APP_STATE } from "./types";
+import { DEFAULT_APP_STATE, DEFAULT_MODEL } from "./types";
 
 const baseValues = {
   apiKey: "",
@@ -61,8 +61,21 @@ describe("profileSchema", () => {
     expect(() => profileSchema.parse(values)).toThrow();
   });
 
-  it("rejects an empty model", () => {
-    expect(() => profileSchema.parse({ ...baseValues, model: "" })).toThrow();
+  it("falls back to the default model for an unknown value", () => {
+    expect(profileSchema.parse({ ...baseValues, model: "" }).model).toBe(
+      DEFAULT_MODEL,
+    );
+    expect(
+      profileSchema.parse({ ...baseValues, model: "not-a-model" }).model,
+    ).toBe(DEFAULT_MODEL);
+  });
+
+  it("rejects a malformed URL", () => {
+    const values = {
+      ...baseValues,
+      rawSources: { ...baseValues.rawSources, linkedin: "linkedin.com/in/me" },
+    };
+    expect(() => profileSchema.parse(values)).toThrow();
   });
 });
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   BrainIcon,
   MinimizeIcon,
@@ -20,7 +20,12 @@ import {
   ProfileFieldSet,
   type ProfileFieldGroupConfig,
 } from "@/components/profile-field-set";
-import { StoredAnswers } from "@/components/stored-answers";
+// Only rendered on the data settings view, so keep it out of the first chunk.
+const StoredAnswers = lazy(() =>
+  import("@/components/stored-answers").then((module) => ({
+    default: module.StoredAnswers,
+  })),
+);
 import { SuggestionReviewItem } from "@/components/suggestion-review-item";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -762,7 +767,7 @@ export default function App() {
                           {...form.register("apiKey")}
                         />
                         <FieldDescription>
-                          Stored in chrome.storage.local and only sent to Google AI.
+                          Stored locally (profile in chrome.storage.local, API key in session storage when available) and only sent to Google AI.
                         </FieldDescription>
                       </Field>
 
@@ -814,7 +819,9 @@ export default function App() {
                           </AlertDescription>
                         </Alert>
                       )}
-                      <StoredAnswers />
+                      <Suspense fallback={<Spinner />}>
+                        <StoredAnswers />
+                      </Suspense>
                     </CardContent>
 
                     <CardFooter className="justify-end">
