@@ -112,7 +112,32 @@ It supports:
 - persistent widget state
 - persistent session context while hidden
 
-### 4. Local Site Memory
+### 4. Answer Memory
+
+The extension remembers the values you have already given, so you do not start
+from zero on every application.
+
+Three fill modes, selected in the `Fill` tab:
+
+- **Remembered** reuses answers from this site or another one. No AI is called.
+- **AI empty** fills only the fields still blank, leaving what you typed alone.
+- **AI complete** answers every field, including the ones already filled.
+
+Answers are stored in two layers:
+
+- `site` scoped to `domain::ats`, for values specific to one application
+- `global`, keyed by the normalized field label, for answers that carry over
+  everywhere (notice period, work eligibility, and so on)
+
+Resolution order is site, then global, then the structured profile, then AI.
+The global layer is what removes the need to retype at a new company.
+
+When answers are learned:
+
+- after you apply a fill, the values that actually landed on the page
+- after you submit a form, or stop typing for 8 seconds
+
+### 5. Local Site Memory
 
 The extension stores lightweight history per site / ATS:
 
@@ -123,6 +148,19 @@ The extension stores lightweight history per site / ATS:
 - fields previously edited by hand
 
 This improves future matching and makes repeated application flows more reliable.
+
+### Storage and isolation
+
+Answer memory lives in IndexedDB owned by the service worker, never by the
+content script. That distinction is the security boundary: a content script
+runs in an isolated world but shares the *page's* origin, so an IndexedDB handle
+opened there would write into the storage of the site being filled, where the
+page and any extension with page read access could see it.
+
+Extension storage is isolated per extension ID, so other extensions cannot read
+this data. Password fields are never captured, and fields classified as high
+risk (salary, sponsorship, work authorization, consent) are never persisted.
+Everything stored is listed and deletable under `Settings`.
 
 ## Product Flow
 
@@ -161,9 +199,20 @@ If you add screenshots later, create a `docs/` or `assets/` folder and reference
 ```text
 src/
   App.tsx
-    Main extension UI
-    Candidate profile editor
-    Review-before-fill workflow
+    App shell: header, tabs, panels
+    Save / apply actions
+
+  components/
+    mode-toggle.tsx        Theme switch (dropdown + radio group)
+    profile-completeness.tsx  Progress + per-section checklist
+    profile-field-set.tsx  Typed Field/FieldGroup renderer
+    suggestion-review-item.tsx  One reviewable suggestion row
+    stored-answers.tsx     Inspectable + deletable saved answers
+    theme-provider.tsx     next-themes wrapper
+    ui/                    shadcn/ui source components (Base UI)
+
+  hooks/
+    use-autofill-flow.ts   Scan, apply, generate, save orchestration
 
   background/index.ts
     Suggestion orchestration
@@ -177,12 +226,33 @@ src/
     Page integration
     Floating widget host
 
-  lib/types.ts
-    Canonical app contracts
+  lib/
+    types.ts           Canonical app contracts
+    storage.ts         Local storage schema + migrations
+    messaging.ts       Chrome messaging wrappers
+    profile-schema.ts  Zod schema + form value mapping
+    completeness.ts    Profile completeness rules
+    answers-db.ts      IndexedDB answer memory (service worker only)
+    field-capture.ts   Reads already-filled values from the DOM
 
-  lib/storage.ts
-    Local storage schema
-    State migration helpers
+  index.css            Theme tokens (oklch) + Base layer
+```
+
+### UI conventions
+
+Components come from shadcn/ui with the Base UI primitive set and are added as
+source code, so they can be edited in place. Forms use `FieldGroup` / `Field`,
+overlays and popups handle their own stacking, status colors come from semantic
+tokens (`bg-primary`, `text-muted-foreground`), and layout uses `gap-*` rather
+than `space-*`. Responsive behavior relies on container queries, so the same UI
+adapts inside the 420px in-page widget and a full-width tab.
+
+To add or update a component:
+
+```bash
+npx shadcn@latest add <component>
+npx shadcn@latest add <component> --dry-run
+npx shadcn@latest info
 ```
 
 ### Current internal model
@@ -202,8 +272,8 @@ The app is organized around a local-first canonical state:
 - TypeScript
 - Vite
 - CRXJS
-- Tailwind CSS
-- Radix UI
+- Tailwind CSS v4
+- shadcn/ui on Base UI (`base-nova` style)
 - React Hook Form
 - Zod
 - Gemini API
@@ -266,7 +336,7 @@ In the `Profile` tab:
 - paste your resume
 - add LinkedIn / GitHub / portfolio
 - optionally add notes
-- click `Generate Profile`
+- click `Generate profile`
 - review generated structured fields
 - save your changes
 
@@ -282,10 +352,10 @@ In the `Settings` tab:
 
 In the `Fill` tab:
 
-- click `Analyze Current Form`
-- inspect generated suggestions
-- edit or ignore anything you do not want
-- apply approved suggestions
+- click `Analyze current form`
+- inspect each suggestion with its source, confidence and risk
+- edit, accept or ignore anything you do not want
+- apply `Fill approved` or `Fill high confidence`
 
 ## Privacy Model
 

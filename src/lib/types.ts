@@ -54,18 +54,33 @@ export type FieldDescriptor = {
   componentKind: string;
   riskLevel: "low" | "medium" | "high";
   options?: FillFieldOption[];
+  /**
+   * Value already present in the field when the page was scanned. Lets the
+   * background tell empty fields from filled ones, which is what separates
+   * "fill what's missing" from "fill everything".
+   */
+  currentValue: string;
 };
 
 export type FillSuggestion = {
   fieldId: string;
   label: string;
   value: string;
-  source: "manual" | "profile" | "rules" | "ai";
+  source: "manual" | "profile" | "rules" | "memory" | "ai";
   confidence: "high" | "medium" | "low";
   reason: string;
   needsReview: boolean;
   riskLevel: "low" | "medium" | "high";
 };
+
+/**
+ * How much of the form to touch.
+ *
+ * - `memory` reuses answers already given here or on another application. No AI.
+ * - `ai-empty` fills only what is blank, so anything already typed survives.
+ * - `ai-full` answers every field, including the ones already filled.
+ */
+export type FillMode = "memory" | "ai-empty" | "ai-full";
 
 export type SiteHistoryEntry = {
   key: string;

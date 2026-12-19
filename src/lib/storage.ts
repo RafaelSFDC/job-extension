@@ -135,9 +135,16 @@ function migrateLegacyState(result: Record<string, unknown>): AppStorageState {
   };
 }
 
+const storage = globalThis.chrome?.storage?.local;
+
 export function getStorageState(): Promise<AppStorageState> {
   return new Promise((resolve) => {
-    chrome.storage.local.get(LEGACY_KEYS, (result) => {
+    if (!storage) {
+      resolve(cloneDefaultState());
+      return;
+    }
+
+    storage.get(LEGACY_KEYS, (result) => {
       resolve(migrateLegacyState(result));
     });
   });
@@ -156,7 +163,12 @@ export function saveStorageState(state: AppStorageState): Promise<void> {
   };
 
   return new Promise((resolve) => {
-    chrome.storage.local.set(
+    if (!storage) {
+      resolve();
+      return;
+    }
+
+    storage.set(
       {
         [APP_STATE_KEY]: normalizedState,
       },

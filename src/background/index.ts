@@ -4,11 +4,20 @@ import {
   PROFILE_KEYS,
   type CandidateProfile,
   type FieldDescriptor,
+  type FillMode,
   type FillSuggestion,
   type SiteHistoryEntry,
   type StructuredProfile,
   type StructuredProfileKey,
 } from "../lib/types";
+import {
+  getGlobalAnswer,
+  getSiteAnswer,
+  rememberAnswer,
+  normalizeFieldKey,
+  type SiteRef,
+} from "../lib/answers-db";
+import { normalizeDomain } from "../lib/messaging";
 
 type FillFormRequest = {
   action?: string;
@@ -33,6 +42,33 @@ type FillFormPayload = {
     customPrompt: string;
   };
   siteHistory?: SiteHistoryEntry;
+  mode: FillMode;
+};
+
+type RememberAnswersRequest = {
+  action?: string;
+  payload?: RememberAnswersPayload;
+};
+
+/**
+ * Values the user actually landed on the page with. Sent after a fill or after
+ * a manual submission, and is the only source of truth worth learning from
+ * because it reflects corrections made outside the extension.
+ */
+type RememberAnswersPayload = {
+  siteUrl: string;
+  ats: string;
+  answers: Array<{
+    label: string;
+    value: string;
+    riskLevel: "low" | "medium" | "high";
+  }>;
+};
+
+type RememberAnswersResponse = {
+  success: boolean;
+  remembered: number;
+  skipped: number;
 };
 
 type GenerateProfilePayload = {
@@ -77,12 +113,21 @@ chrome.action.onClicked.addListener((tab) => {
 
 chrome.runtime.onMessage.addListener(
   (
-    request: FillFormRequest | GenerateProfileRequest,
+    request: FillFormRequest | GenerateProfileRequest | RememberAnswersRequest,
     _sender: chrome.runtime.MessageSender,
-    sendResponse: (response?: FillFormResponse | GenerateProfileResponse) => void,
+    sendResponse: (
+      response?: FillFormResponse | GenerateProfileResponse | RememberAnswersResponse,
+    ) => void,
   ) => {
     if (request.action === "FILL_FORM") {
       handleFillForm((request as FillFormRequest).payload).then(sendResponse);
+      return true;
+    }
+
+    if (request.action === "REMEMBER_ANSWERS") {
+      handleRememberAnswers((request as RememberAnswersRequest).payload).then(
+        sendResponse,
+      );
       return true;
     }
 
@@ -102,30 +147,59 @@ async function handleFillForm(payload?: FillFormPayload): Promise<FillFormRespon
     return { success: false, error: "Missing form payload." };
   }
 
-  const { fields, jobDescription, pageTitle, siteUrl, ats, profile, settings, siteHistory } =
-    payload;
+  const {
+    fields,
+    jobDescription,
+    pageTitle,
+    siteUrl,
+    ats,
+    profile,
+    settings,
+    siteHistory,
+    mode,
+  } = payload;
 
   try {
-    const ruleSuggestions = buildRuleSuggestions(fields, profile, siteHistory);
-    const suggestedIds = new Set(ruleSuggestions.map((suggestion) => suggestion.fieldId));
-    const unresolvedFields = fields.filter((field) => !suggestedIds.has(field.id));
+    const site: SiteRef = { domain: normalizeDomain(siteUrl), ats };
+    const targetFields = selectTargetFields(fields, mode);
+
+    if (targetFields.length === 0) {
+      return { success: true, suggestions: [] };
+    }
+
+    // Answer memory first: a value reused from a previous application is more
+    // trustworthy than anything the model could produce now.
+    const memorySuggestions = await buildMemorySuggestions(targetFields, site);
+
+    const ruleSuggestions =
+      mode === "memory" ? [] : buildRuleSuggestions(targetFields, profile, siteHistory);
+
+    const resolvedIds = new Set(
+      [...memorySuggestions, ...ruleSuggestions].map((suggestion) => suggestion.fieldId),
+    );
+    const unresolvedFields = targetFields.filter((field) => !resolvedIds.has(field.id));
 
     const aiSuggestions =
-      unresolvedFields.length === 0 || !settings.apiKey.trim()
+      mode === "memory" ||
+      unresolvedFields.length === 0 ||
+      !settings.apiKey.trim()
         ? []
-        : await buildAISuggestions(
-            unresolvedFields,
-            {
-              jobDescription,
-              pageTitle,
-              siteUrl,
-              ats,
-              profile,
-              settings,
-            },
-          );
+        : await buildAISuggestions(unresolvedFields, {
+            jobDescription,
+            pageTitle,
+            siteUrl,
+            ats,
+            profile,
+            settings,
+            mode,
+          });
 
-    const suggestions = [...ruleSuggestions, ...aiSuggestions].sort(sortSuggestions);
+    const suggestions = [
+      ...memorySuggestions,
+      ...ruleSuggestions,
+      ...aiSuggestions,
+    ].sort(sortSuggestions);
+
     return { success: true, suggestions };
   } catch (error) {
     console.error("Autofill error:", error);
@@ -136,11 +210,94 @@ async function handleFillForm(payload?: FillFormPayload): Promise<FillFormRespon
   }
 }
 
+/**
+ * `memory` never calls the model. The other two narrow the field set first:
+ * `ai-empty` leaves anything already typed untouched, `ai-full` keeps it all.
+ */
+function selectTargetFields(fields: FieldDescriptor[], mode: FillMode) {
+  if (mode === "ai-full") return fields;
+  return fields.filter((field) => !field.currentValue.trim());
+}
+
+/**
+ * Resolves each field against the site it was used on, then against the global
+ * layer learned anywhere. The global hit is what stops a candidate from
+ * starting over on every new company.
+ */
+async function buildMemorySuggestions(
+  fields: FieldDescriptor[],
+  site: SiteRef,
+): Promise<FillSuggestion[]> {
+  const suggestions: FillSuggestion[] = [];
+
+  for (const field of fields) {
+    const label = field.label || field.placeholder || field.name;
+    if (!label) continue;
+
+    const fieldKey = normalizeFieldKey(label);
+    if (!fieldKey) continue;
+
+    const siteHit = await getSiteAnswer(site, fieldKey);
+    const record = siteHit ?? (await getGlobalAnswer(fieldKey));
+    if (!record?.value) continue;
+
+    suggestions.push({
+      fieldId: field.id,
+      label,
+      value: mapValueToFieldOption(field, record.value),
+      source: "memory",
+      confidence: "high",
+      reason: siteHit
+        ? `Reused your previous answer on ${site.domain}.`
+        : `Reused an answer you gave on another application.`,
+      needsReview: false,
+      riskLevel: field.riskLevel,
+    });
+  }
+
+  return suggestions;
+}
+
+async function handleRememberAnswers(
+  payload?: RememberAnswersPayload,
+): Promise<RememberAnswersResponse> {
+  if (!payload) {
+    return { success: false, remembered: 0, skipped: 0 };
+  }
+
+  const site: SiteRef = {
+    domain: normalizeDomain(payload.siteUrl),
+    ats: payload.ats,
+  };
+
+  let remembered = 0;
+  let skipped = 0;
+
+  for (const answer of payload.answers) {
+    const stored = await rememberAnswer(
+      {
+        scope: "site",
+        fieldKey: normalizeFieldKey(answer.label),
+        label: answer.label,
+        value: answer.value,
+        riskLevel: answer.riskLevel,
+        source: "observed",
+      },
+      site,
+    );
+
+    if (stored) remembered += 1;
+    else skipped += 1;
+  }
+
+  return { success: true, remembered, skipped };
+}
+
 async function buildAISuggestions(
   fields: FieldDescriptor[],
   input: Omit<FillFormPayload, "fields" | "siteHistory">,
 ) {
-  const { profile, settings, jobDescription, pageTitle, siteUrl, ats } = input;
+  const { profile, settings, jobDescription, pageTitle, siteUrl, ats, mode } = input;
 
   const genAI = new GoogleGenerativeAI(settings.apiKey);
   const model = genAI.getGenerativeModel({
@@ -166,6 +323,7 @@ async function buildAISuggestions(
         siteUrl,
         ats,
         customPrompt: settings.customPrompt,
+        mode,
       });
 
       const rawItems = await requestCategoryItems(model, prompt);
@@ -526,9 +684,10 @@ function buildCategoryPrompt(
     siteUrl: string;
     ats: string;
     customPrompt: string;
+    mode: FillMode;
   },
 ) {
-  const systemInstruction = getSystemInstruction(category);
+  const systemInstruction = getSystemInstruction(category, input.mode);
   const resumeLimit = category === "identity" || category === "professional" ? 4000 : 14000;
 
   return `
@@ -567,6 +726,7 @@ function buildCategoryPrompt(
         required: field.required,
         group: field.group,
         options: field.options ?? [],
+        currentValue: field.currentValue,
       })),
     )}
 
@@ -581,21 +741,31 @@ function buildCategoryPrompt(
     3. Keep single-line fields concise.
     4. Leave unknown values as empty string.
     5. Do not include markdown.
-    ${input.customPrompt ? `6. Additional user instructions:\n${input.customPrompt}` : ""}
+    6. Fields carry a "currentValue". ${
+      input.mode === "ai-full"
+        ? `This run completes the whole form, so answer every field. When currentValue is not empty, treat it as the candidate's own wording: keep their point, improve clarity and professionalism, and never contradict a fact they stated.`
+        : `This run only touches blank fields, so every currentValue you receive is empty and you must answer all of them.`
+    }
+    ${input.customPrompt ? `7. Additional user instructions:\n${input.customPrompt}` : ""}
   `;
 }
 
-function getSystemInstruction(category: SuggestionCategory) {
+function getSystemInstruction(category: SuggestionCategory, mode: FillMode) {
+  const fullForm =
+    mode === "ai-full"
+      ? " You complete every field of the form, including ones that already hold text."
+      : " You only answer fields that are currently empty.";
+
   if (category === "identity") {
-    return "You fill identity and contact fields for job applications with maximum factual accuracy.";
+    return `You fill identity and contact fields for job applications with maximum factual accuracy.${fullForm}`;
   }
   if (category === "professional") {
-    return "You fill professional background fields using resume evidence, keeping answers precise and non-inventive.";
+    return `You fill professional background fields using resume evidence, keeping answers precise and non-inventive.${fullForm}`;
   }
   if (category === "cover-letter") {
-    return "You write tailored but concise application answers and cover letters grounded in the candidate profile and job description.";
+    return `You write tailored but concise application answers and cover letters grounded in the candidate profile and job description.${fullForm}`;
   }
-  return "You answer short application questions succinctly and safely.";
+  return `You answer short application questions succinctly and safely.${fullForm}`;
 }
 
 function inferAIConfidence(field: FieldDescriptor, category: SuggestionCategory) {

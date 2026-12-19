@@ -1,1272 +1,727 @@
-import { useEffect, useState } from "react";
-import { useForm, type Resolver } from "react-hook-form";
+import { useState } from "react";
+import {
+  BrainIcon,
+  MinimizeIcon,
+  ScanSearchIcon,
+  SparklesIcon,
+} from "lucide-react";
+import { useForm, useWatch, type Resolver } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import * as z from "zod";
-import "./App.css";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "./components/ui/tabs";
+
+import { ModeToggle } from "@/components/mode-toggle";
+import { ProfileCompleteness } from "@/components/profile-completeness";
+import {
+  ProfileFieldSet,
+  type ProfileFieldGroupConfig,
+} from "@/components/profile-field-set";
+import { StoredAnswers } from "@/components/stored-answers";
+import { SuggestionReviewItem } from "@/components/suggestion-review-item";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
+  CardFooter,
   CardHeader,
   CardTitle,
-} from "./components/ui/card";
-import { Button } from "./components/ui/button";
-import { Input } from "./components/ui/input";
-import { Textarea } from "./components/ui/textarea";
-import { Label } from "./components/ui/label";
+} from "@/components/ui/card";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
-  Accordion,
-  AccordionContent,
-  AccordionItem,
-  AccordionTrigger,
-} from "./components/ui/accordion";
-import { Toaster } from "./components/ui/sonner";
-import { toast } from "sonner";
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+  FieldLegend,
+} from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Separator } from "@/components/ui/separator";
+import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Toaster, toast } from "@/components/ui/toast";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
-  BadgeCheck,
-  CircleAlert,
-  History,
-  Loader2,
-  Lock,
-  Minimize2,
-  ScanSearch,
-  Settings,
-  Sparkles,
-  User,
-  Wand2,
-  Briefcase,
-  GraduationCap,
-  MapPin,
-} from "lucide-react";
-import { ModeToggle } from "./components/mode-toggle";
-import { getStorageState, saveStorageState } from "./lib/storage";
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { useAutofillFlow } from "@/hooks/use-autofill-flow";
+import { computeCompleteness } from "@/lib/completeness";
+import { normalizeDomain } from "@/lib/messaging";
 import {
-  DEFAULT_MODEL,
-  PROFILE_KEYS,
-  type AppStorageState,
-  type CandidateProfile,
-  type FieldDescriptor,
-  type FillSuggestion,
-  type SiteHistoryEntry,
-  type StructuredProfile,
-  type StructuredProfileKey,
-} from "./lib/types";
+  EMPTY_PROFILE_FORM_VALUES,
+  profileSchema,
+  type ProfileFormValues,
+} from "@/lib/profile-schema";
+import type { FillMode } from "@/lib/types";
 
-const profileSchema = z.object({
-  apiKey: z.string().optional(),
-  model: z.string().default(DEFAULT_MODEL),
-  customPrompt: z.string().optional(),
-  preferManualOverrides: z.boolean().default(true),
-  rawSources: z.object({
-    resume: z.string().min(1, "Resume is required for autofill"),
-    linkedin: z.string().default(""),
-    github: z.string().default(""),
-    portfolio: z.string().default(""),
-    notes: z.string().default(""),
-  }),
-  structuredProfile: z.object({
-    fullName: z.string().default(""),
-    email: z.string().email("Invalid email").or(z.literal("")),
-    phone: z.string().default(""),
-    linkedin: z.string().default(""),
-    github: z.string().default(""),
-    portfolio: z.string().default(""),
-    city: z.string().default(""),
-    state: z.string().default(""),
-    country: z.string().default(""),
-    zipCode: z.string().default(""),
-    currentRole: z.string().default(""),
-    yearsOfExperience: z.string().default(""),
-    salaryExpectation: z.string().default(""),
-    noticePeriod: z.string().default(""),
-    highestDegree: z.string().default(""),
-    university: z.string().default(""),
-    englishLevel: z.string().default(""),
-  }),
-});
+type TabValue = "fill" | "profile" | "settings";
 
-type ProfileFormValues = z.output<typeof profileSchema>;
+const FILL_MODES: Array<{ value: FillMode; label: string; hint: string; icon: React.ReactNode }> = [
+  {
+    value: "memory",
+    label: "Remembered",
+    hint: "Reuses answers you already gave, here or on another application. No AI.",
+    icon: <BrainIcon />,
+  },
+  {
+    value: "ai-empty",
+    label: "AI empty",
+    hint: "AI fills only the fields still blank, leaving what you typed untouched.",
+    icon: <SparklesIcon />,
+  },
+  {
+    value: "ai-full",
+    label: "AI complete",
+    hint: "AI answers every field, including the ones already filled.",
+    icon: <ScanSearchIcon />,
+  },
+];
 
-type ScanFieldsResponse = {
-  fields: FieldDescriptor[];
-  jobDescription: string;
-  pageTitle: string;
-  siteUrl: string;
-  ats: string;
-};
+const MODELS = [
+  { value: "gemini-2.5-flash", label: "Gemini 2.5 Flash", hint: "Recommended" },
+  { value: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite", hint: "Cheapest" },
+  { value: "gemini-2.5-pro", label: "Gemini 2.5 Pro", hint: "Best quality" },
+] as const;
 
-type FillFormResponse = {
-  success: boolean;
-  suggestions?: FillSuggestion[];
-  error?: string;
-};
+const MODEL_ITEMS = MODELS.map((model) => ({
+  value: model.value,
+  label: `${model.label} · ${model.hint}`,
+}));
 
-type GenerateProfileResponse = {
-  success: boolean;
-  profile?: StructuredProfile;
-  generatedAt?: string;
-  error?: string;
-};
+const SOURCE_GROUPS: ProfileFieldGroupConfig[] = [
+  {
+    id: "sources",
+    fields: [
+      {
+        group: "rawSources",
+        name: "resume",
+        label: "Resume",
+        placeholder: "Paste the full CV text here...",
+        multiline: true,
+        rows: 8,
+      },
+      {
+        group: "rawSources",
+        name: "linkedin",
+        label: "LinkedIn URL",
+        placeholder: "linkedin.com/in/...",
+        type: "url",
+      },
+      {
+        group: "rawSources",
+        name: "github",
+        label: "GitHub URL",
+        placeholder: "github.com/...",
+        type: "url",
+      },
+      {
+        group: "rawSources",
+        name: "portfolio",
+        label: "Portfolio URL",
+        placeholder: "portfolio.dev",
+        type: "url",
+      },
+      {
+        group: "rawSources",
+        name: "notes",
+        label: "Notes",
+        placeholder: "Extra context, availability, preferred markets...",
+        multiline: true,
+        rows: 3,
+      },
+    ],
+  },
+];
 
-type ReviewSuggestion = FillSuggestion & {
-  accepted: boolean;
-  editedValue: string;
-  originalValue: string;
-  applyStatus?: "applied" | "failed" | null;
-};
+const PROFILE_GROUPS: ProfileFieldGroupConfig[] = [
+  {
+    id: "structured",
+    columns: 2,
+    fields: [
+      { group: "structuredProfile", name: "fullName", label: "Full name" },
+      { group: "structuredProfile", name: "email", label: "Email", type: "email" },
+      { group: "structuredProfile", name: "phone", label: "Phone", type: "tel" },
+      {
+        group: "structuredProfile",
+        name: "linkedin",
+        label: "LinkedIn",
+        type: "url",
+      },
+      { group: "structuredProfile", name: "github", label: "GitHub", type: "url" },
+      {
+        group: "structuredProfile",
+        name: "portfolio",
+        label: "Portfolio",
+        type: "url",
+      },
+      { group: "structuredProfile", name: "city", label: "City" },
+      { group: "structuredProfile", name: "state", label: "State" },
+      { group: "structuredProfile", name: "country", label: "Country" },
+      { group: "structuredProfile", name: "zipCode", label: "Zip code" },
+      {
+        group: "structuredProfile",
+        name: "currentRole",
+        label: "Current role",
+      },
+      {
+        group: "structuredProfile",
+        name: "yearsOfExperience",
+        label: "Years of experience",
+      },
+      {
+        group: "structuredProfile",
+        name: "noticePeriod",
+        label: "Notice period",
+      },
+      {
+        group: "structuredProfile",
+        name: "salaryExpectation",
+        label: "Salary expectation",
+      },
+      {
+        group: "structuredProfile",
+        name: "highestDegree",
+        label: "Highest degree",
+      },
+      {
+        group: "structuredProfile",
+        name: "university",
+        label: "University",
+      },
+      {
+        group: "structuredProfile",
+        name: "englishLevel",
+        label: "English level",
+      },
+    ],
+  },
+];
 
-type ReviewSummary = {
-  pageTitle: string;
-  siteUrl: string;
-  ats: string;
-  totalFieldsDetected: number;
-};
-
-function mapStateToFormValues(state: AppStorageState): ProfileFormValues {
-  return {
-    apiKey: state.settings.apiKey,
-    model: state.settings.model || DEFAULT_MODEL,
-    customPrompt: state.settings.customPrompt,
-    preferManualOverrides: state.profile.preferManualOverrides,
-    rawSources: state.profile.rawSources,
-    structuredProfile: state.profile.structuredProfile,
-  };
+function isEmbeddedWidget() {
+  return new URLSearchParams(window.location.search).get("embedded") === "1";
 }
 
-function buildCandidateProfile(
-  values: ProfileFormValues,
-  lockedFields: StructuredProfileKey[],
-  generatedAt: string | null,
-): CandidateProfile {
-  return {
-    rawSources: {
-      ...values.rawSources,
-      linkedin: values.rawSources.linkedin || values.structuredProfile.linkedin,
-      github: values.rawSources.github || values.structuredProfile.github,
-      portfolio: values.rawSources.portfolio || values.structuredProfile.portfolio,
-    },
-    structuredProfile: {
-      ...values.structuredProfile,
-      linkedin: values.structuredProfile.linkedin || values.rawSources.linkedin,
-      github: values.structuredProfile.github || values.rawSources.github,
-      portfolio: values.structuredProfile.portfolio || values.rawSources.portfolio,
-    },
-    lockedFields,
-    generatedAt,
-    preferManualOverrides: values.preferManualOverrides,
-  };
-}
-
-function buildStorageState(
-  values: ProfileFormValues,
-  lockedFields: StructuredProfileKey[],
-  generatedAt: string | null,
-  history: SiteHistoryEntry[],
-): AppStorageState {
-  return {
-    version: 1,
-    settings: {
-      apiKey: values.apiKey || "",
-      model: values.model || DEFAULT_MODEL,
-      customPrompt: values.customPrompt || "",
-    },
-    profile: buildCandidateProfile(values, lockedFields, generatedAt),
-    history,
-  };
-}
-
-function getStructuredDirtyKeys(
-  dirtyFields: Partial<Record<keyof ProfileFormValues, unknown>>,
-): StructuredProfileKey[] {
-  const dirtyStructured = dirtyFields.structuredProfile as
-    | Partial<Record<StructuredProfileKey, boolean>>
-    | undefined;
-  return PROFILE_KEYS.filter((key) => Boolean(dirtyStructured?.[key]));
-}
-
-function getActiveTab() {
-  return new Promise<chrome.tabs.Tab>((resolve, reject) => {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-        return;
-      }
-      const activeTab = tabs[0];
-      if (!activeTab?.id) {
-        reject(new Error("No active tab found"));
-        return;
-      }
-      resolve(activeTab);
-    });
-  });
-}
-
-function sendMessageToTab<TResponse>(tabId: number, message: unknown) {
-  return new Promise<TResponse>((resolve, reject) => {
-    chrome.tabs.sendMessage(tabId, message, (response: TResponse) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-        return;
-      }
-      resolve(response);
-    });
-  });
-}
-
-function sendRuntimeMessage<TResponse>(message: unknown) {
-  return new Promise<TResponse>((resolve, reject) => {
-    chrome.runtime.sendMessage(message, (response: TResponse) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-        return;
-      }
-      resolve(response);
-    });
-  });
-}
-
-function normalizeDomain(siteUrl: string) {
-  try {
-    return new URL(siteUrl).hostname;
-  } catch {
-    return "unknown";
-  }
-}
-
-function makeHistoryKey(domain: string, ats: string) {
-  return `${domain}::${ats}`;
-}
-
-function computeCompleteness(values: ProfileFormValues) {
-  const profile = values.structuredProfile;
-  const raw = values.rawSources;
-  return [
-    { label: "Contact", done: Boolean(profile.fullName && profile.email && profile.phone) },
-    { label: "Links", done: Boolean(raw.linkedin || raw.github || raw.portfolio) },
-    { label: "Location", done: Boolean(profile.city && profile.country) },
-    {
-      label: "Experience",
-      done: Boolean(profile.currentRole && profile.yearsOfExperience && raw.resume),
-    },
-    { label: "Education", done: Boolean(profile.highestDegree || profile.university) },
-    {
-      label: "Preferences",
-      done: Boolean(profile.englishLevel || profile.noticePeriod || profile.salaryExpectation),
-    },
-  ];
+function minimizeWidget() {
+  window.parent.postMessage(
+    { source: "job-extension-ui", type: "MINIMIZE_WIDGET" },
+    "*",
+  );
 }
 
 export default function App() {
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [isApplying, setIsApplying] = useState(false);
-  const [isGeneratingProfile, setIsGeneratingProfile] = useState(false);
-  const [storageState, setStorageState] = useState<AppStorageState | null>(null);
-  const [reviewSuggestions, setReviewSuggestions] = useState<ReviewSuggestion[]>([]);
-  const [reviewSummary, setReviewSummary] = useState<ReviewSummary | null>(null);
-  const [activeTab, setActiveTab] = useState<"fill" | "profile" | "settings">("fill");
-  const isEmbedded = new URLSearchParams(window.location.search).get("embedded") === "1";
+  const [activeTab, setActiveTab] = useState<TabValue>("fill");
+  const [fillMode, setFillMode] = useState<FillMode>("memory");
+  const [embedded] = useState(isEmbeddedWidget);
 
   const form = useForm<ProfileFormValues>({
     resolver: zodResolver(profileSchema) as Resolver<ProfileFormValues>,
-    defaultValues: mapStateToFormValues({
-      version: 1,
-      settings: {
-        apiKey: "",
-        model: DEFAULT_MODEL,
-        customPrompt: "",
-      },
-      profile: {
-        rawSources: {
-          resume: "",
-          linkedin: "",
-          github: "",
-          portfolio: "",
-          notes: "",
-        },
-        structuredProfile: {
-          fullName: "",
-          email: "",
-          phone: "",
-          linkedin: "",
-          github: "",
-          portfolio: "",
-          city: "",
-          state: "",
-          country: "",
-          zipCode: "",
-          currentRole: "",
-          yearsOfExperience: "",
-          salaryExpectation: "",
-          noticePeriod: "",
-          highestDegree: "",
-          university: "",
-          englishLevel: "",
-        },
-        lockedFields: [],
-        generatedAt: null,
-        preferManualOverrides: true,
-      },
-      history: [],
-    }),
+    defaultValues: EMPTY_PROFILE_FORM_VALUES,
+    mode: "onSubmit",
   });
 
-  const values = form.watch();
+  const flow = useAutofillFlow(form);
+  const watchedValues = useWatch({ control: form.control });
+  const values: ProfileFormValues = {
+    ...EMPTY_PROFILE_FORM_VALUES,
+    ...watchedValues,
+    rawSources: {
+      ...EMPTY_PROFILE_FORM_VALUES.rawSources,
+      ...watchedValues?.rawSources,
+    },
+    structuredProfile: {
+      ...EMPTY_PROFILE_FORM_VALUES.structuredProfile,
+      ...watchedValues?.structuredProfile,
+    },
+  };
   const completeness = computeCompleteness(values);
-  const completedSections = completeness.filter((item) => item.done).length;
+  const lockedFieldCount = flow.storageState?.profile.lockedFields.length ?? 0;
+  const history = flow.storageState?.history ?? [];
+  const latestHistory = history[0];
 
-  useEffect(() => {
-    getStorageState().then((state) => {
-      setStorageState(state);
-      form.reset(mapStateToFormValues(state));
-    });
-  }, [form]);
-
-  const saveCurrentState = async (
-    nextValues: ProfileFormValues,
-    nextLockedFields: StructuredProfileKey[],
-    generatedAt: string | null,
-    nextHistory?: SiteHistoryEntry[],
-  ) => {
-    const stateToSave = buildStorageState(
-      nextValues,
-      nextLockedFields,
-      generatedAt,
-      nextHistory ?? storageState?.history ?? [],
-    );
-    await saveStorageState(stateToSave);
-    setStorageState(stateToSave);
-  };
-
-  const onSave = async (data: ProfileFormValues) => {
-    try {
-      const dirtyKeys = getStructuredDirtyKeys(
-        form.formState.dirtyFields as Partial<Record<keyof ProfileFormValues, unknown>>,
-      );
-      const currentLocked = new Set(storageState?.profile.lockedFields ?? []);
-      const nextLockedFields = data.preferManualOverrides
-        ? [...new Set([...currentLocked, ...dirtyKeys])]
-        : [];
-
-      const normalizedValues: ProfileFormValues = {
-        ...data,
-        structuredProfile: {
-          ...data.structuredProfile,
-          linkedin: data.structuredProfile.linkedin || data.rawSources.linkedin,
-          github: data.structuredProfile.github || data.rawSources.github,
-          portfolio: data.structuredProfile.portfolio || data.rawSources.portfolio,
-        },
-      };
-
-      await saveCurrentState(
-        normalizedValues,
-        nextLockedFields,
-        storageState?.profile.generatedAt ?? null,
-      );
-      form.reset(normalizedValues);
-      toast.success("Profile and settings saved.");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to save profile.");
-    }
-  };
-
-  const handleAnalyze = async () => {
-    const currentValues = form.getValues();
-    const hasApiKey = Boolean(currentValues.apiKey?.trim());
-    if (!hasApiKey) {
-      toast.info("No Gemini API key set. Only deterministic profile rules will run.");
-    } else if (!currentValues.rawSources.resume.trim()) {
-      toast.info("Resume is empty, AI suggestions will have limited context.");
-    }
-
-    setIsAnalyzing(true);
-    try {
-      const tab = await getActiveTab();
-      const scanResponse = await sendMessageToTab<ScanFieldsResponse>(tab.id!, {
-        action: "SCAN_FOR_FIELDS",
+  const handleGenerateProfile = () => {
+    if (!values.apiKey) {
+      toast.add({
+        title: "Add your Gemini API key in Settings first.",
+        type: "error",
       });
-
-      if (!scanResponse?.fields?.length) {
-        toast.error("No form fields detected on this page.");
-        return;
-      }
-
-      const domain = normalizeDomain(scanResponse.siteUrl);
-      const siteHistory = storageState?.history.find(
-        (entry) => entry.key === makeHistoryKey(domain, scanResponse.ats),
-      );
-
-      const response = await sendRuntimeMessage<FillFormResponse>({
-        action: "FILL_FORM",
-        payload: {
-          fields: scanResponse.fields,
-          jobDescription: scanResponse.jobDescription,
-          pageTitle: scanResponse.pageTitle,
-          siteUrl: scanResponse.siteUrl,
-          ats: scanResponse.ats,
-          profile: buildCandidateProfile(
-            currentValues,
-            storageState?.profile.lockedFields ?? [],
-            storageState?.profile.generatedAt ?? null,
-          ),
-          settings: {
-            apiKey: currentValues.apiKey || "",
-            model: currentValues.model || DEFAULT_MODEL,
-            customPrompt: currentValues.customPrompt || "",
-          },
-          siteHistory,
-        },
-      });
-
-      if (!response.success || !response.suggestions) {
-        throw new Error(response.error || "Failed to analyze the form.");
-      }
-
-      setReviewSummary({
-        pageTitle: scanResponse.pageTitle,
-        siteUrl: scanResponse.siteUrl,
-        ats: scanResponse.ats,
-        totalFieldsDetected: scanResponse.fields.length,
-      });
-
-      setReviewSuggestions(
-        response.suggestions.map((suggestion) => ({
-          ...suggestion,
-          accepted: !suggestion.needsReview,
-          editedValue: suggestion.value,
-          originalValue: suggestion.value,
-        })),
-      );
-
-      toast.success("Review suggestions are ready.");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to analyze form.");
-    } finally {
-      setIsAnalyzing(false);
-    }
-  };
-
-  const handleApplySuggestions = async (mode: "approved" | "high-confidence") => {
-    if (!reviewSuggestions.length || !reviewSummary) {
-      toast.error("Run analysis first.");
-      return;
-    }
-
-      setIsApplying(true);
-      try {
-        const tab = await getActiveTab();
-        const filtered = reviewSuggestions.filter((suggestion) => {
-          if (mode === "high-confidence") {
-            return suggestion.accepted && suggestion.confidence === "high";
-          }
-          return suggestion.accepted;
-        });
-
-        if (!filtered.length) {
-          toast.error("No suggestions selected for filling.");
-          return;
-        }
-
-        const results = await Promise.all(
-          filtered.map(async (suggestion) => {
-            const response = await sendMessageToTab<{ success: boolean }>(tab.id!, {
-              action: "SET_FIELD_VALUE",
-              payload: {
-                fieldId: suggestion.fieldId,
-                value: suggestion.editedValue,
-              },
-            });
-            return { suggestion, success: Boolean(response?.success) };
-          }),
-        );
-
-        setReviewSuggestions((current) =>
-          current.map((suggestion) => {
-            const result = results.find(
-              (item) => item.suggestion.fieldId === suggestion.fieldId,
-            );
-            if (!result) return suggestion;
-            return { ...suggestion, applyStatus: result.success ? "applied" : "failed" };
-          }),
-        );
-
-        const appliedCount = results.filter((result) => result.success).length;
-        const failedCount = results.length - appliedCount;
-        const failedFieldLabels = results
-          .filter((result) => !result.success)
-          .map((result) => result.suggestion.label);
-        const manuallyEditedFieldLabels = filtered
-          .filter((suggestion) => suggestion.editedValue !== suggestion.originalValue)
-          .map((suggestion) => suggestion.label);
-
-      const domain = normalizeDomain(reviewSummary.siteUrl);
-      const entry: SiteHistoryEntry = {
-        key: makeHistoryKey(domain, reviewSummary.ats),
-        domain,
-        ats: reviewSummary.ats,
-        lastRunAt: new Date().toISOString(),
-        totalFieldsDetected: reviewSummary.totalFieldsDetected,
-        totalSuggestions: reviewSuggestions.length,
-        totalApplied: appliedCount,
-        failedFieldLabels,
-        manuallyEditedFieldLabels,
-      };
-
-      const nextHistory = [
-        entry,
-        ...(storageState?.history ?? []).filter((item) => item.key !== entry.key),
-      ].slice(0, 12);
-
-      await saveCurrentState(
-        form.getValues(),
-        storageState?.profile.lockedFields ?? [],
-        storageState?.profile.generatedAt ?? null,
-        nextHistory,
-      );
-
-      if (failedCount > 0) {
-        toast.warning(`Applied ${appliedCount}, failed ${failedCount}.`);
-      } else {
-        toast.success(`Applied ${appliedCount} suggestions.`);
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to apply suggestions.");
-    } finally {
-      setIsApplying(false);
-    }
-  };
-
-  const handleGenerateProfile = async () => {
-    const currentValues = form.getValues();
-    if (!currentValues.apiKey) {
-      toast.error("Please enter your Gemini API Key in Settings.");
       setActiveTab("settings");
       return;
     }
-    if (!currentValues.rawSources.resume.trim()) {
-      toast.error("Please paste your resume before generating the profile.");
+
+    if (!values.rawSources.resume.trim()) {
+      toast.add({
+        title: "Paste your resume in the Profile tab first.",
+        type: "error",
+      });
+      setActiveTab("profile");
       return;
     }
 
-    setIsGeneratingProfile(true);
-    try {
-      const response = await sendRuntimeMessage<GenerateProfileResponse>({
-        action: "GENERATE_PROFILE",
-        payload: {
-          profile: buildCandidateProfile(
-            currentValues,
-            storageState?.profile.lockedFields ?? [],
-            storageState?.profile.generatedAt ?? null,
-          ),
-          settings: {
-            apiKey: currentValues.apiKey || "",
-            model: currentValues.model || DEFAULT_MODEL,
-            customPrompt: currentValues.customPrompt || "",
-          },
-        },
-      });
-
-      if (!response.success || !response.profile) {
-        throw new Error(response.error || "Failed to generate profile.");
-      }
-
-      const lockedFields = storageState?.profile.lockedFields ?? [];
-      const lockedSet = new Set(lockedFields);
-      const nextStructuredProfile = PROFILE_KEYS.reduce<StructuredProfile>(
-        (acc, key) => {
-          if (currentValues.preferManualOverrides && lockedSet.has(key)) {
-            acc[key] = currentValues.structuredProfile[key];
-          } else {
-            acc[key] = response.profile?.[key] ?? currentValues.structuredProfile[key];
-          }
-          return acc;
-        },
-        { ...currentValues.structuredProfile },
-      );
-
-      const nextValues: ProfileFormValues = {
-        ...currentValues,
-        structuredProfile: nextStructuredProfile,
-      };
-
-      form.reset(nextValues);
-      await saveCurrentState(
-        nextValues,
-        lockedFields,
-        response.generatedAt ?? new Date().toISOString(),
-      );
-      toast.success("Profile generated from CV and links.");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to generate profile.");
-    } finally {
-      setIsGeneratingProfile(false);
-    }
+    void flow.generateProfile();
   };
-
-  const updateReviewSuggestion = (
-    fieldId: string,
-    patch: Partial<Pick<ReviewSuggestion, "accepted" | "editedValue">>,
-  ) => {
-    setReviewSuggestions((current) =>
-      current.map((suggestion) =>
-        suggestion.fieldId === fieldId ? { ...suggestion, ...patch } : suggestion,
-      ),
-    );
-  };
-
-  const highlightFieldOnPage = async (fieldId: string) => {
-    if (!reviewSummary) return;
-    try {
-      const tab = await getActiveTab();
-      await sendMessageToTab(tab.id!, {
-        action: "HIGHLIGHT_FIELD",
-        payload: { fieldId },
-      });
-    } catch {
-      // Highlighting is best-effort; ignore failures.
-    }
-  };
-
-  const handleUnlockOverrides = async () => {
-    if (!storageState) return;
-    await saveCurrentState(form.getValues(), [], storageState.profile.generatedAt ?? null);
-    toast.success("Manual locks cleared.");
-  };
-
-  const handleMinimize = () => {
-    window.parent.postMessage(
-      {
-        source: "job-extension-ui",
-        type: "MINIMIZE_WIDGET",
-      },
-      "*",
-    );
-  };
-
-  const latestHistory = storageState?.history[0];
 
   return (
-    <div
-      className={`bg-background text-foreground ${
-        isEmbedded
-          ? "h-full min-h-full rounded-[24px] border border-border/60 shadow-2xl"
-          : "w-[420px] min-h-[620px]"
-      }`}
-    >
-      <div className="flex items-center justify-between border-b border-border/60 px-4 py-4">
-        <div>
-          <h1 className="flex items-center gap-2 text-xl font-bold">
-            <Wand2 className="h-5 w-5 text-primary" />
-            AI Job Autofill
-          </h1>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Analyze, review and fill job forms with a local-first candidate profile.
-          </p>
-        </div>
+    <TooltipProvider>
+      <div
+        className={
+          embedded
+            ? "@container flex h-full min-h-0 flex-col overflow-hidden rounded-[24px] border border-border/60 bg-background text-foreground shadow-2xl"
+            : "@container flex min-h-full w-full flex-col bg-background text-foreground"
+        }
+      >
+        <header className="flex shrink-0 items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
+          <div className="min-w-0">
+            <h1 className="font-heading text-base leading-tight font-medium">
+              AI Job Autofill
+            </h1>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              Review every suggestion before it reaches the page.
+            </p>
+          </div>
 
-        <div className="flex items-center gap-2">
-          <ModeToggle />
-          {isEmbedded && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={handleMinimize}
-              className="h-8 w-8 rounded-full"
-            >
-              <Minimize2 className="h-4 w-4" />
-              <span className="sr-only">Minimize widget</span>
-            </Button>
-          )}
-        </div>
-      </div>
-
-      <form onSubmit={form.handleSubmit(onSave)} className="p-4">
-        <Tabs
-          value={activeTab}
-          onValueChange={(value) => setActiveTab(value as typeof activeTab)}
-          className="w-full"
-        >
-          <TabsList className="mb-4 grid w-full grid-cols-3">
-            <TabsTrigger value="fill">Fill</TabsTrigger>
-            <TabsTrigger value="profile">Profile</TabsTrigger>
-            <TabsTrigger value="settings">Settings</TabsTrigger>
-          </TabsList>
-
-          <TabsContent value="fill" className="space-y-4">
-            <Card className="border-border/70">
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2">
-                  <ScanSearch className="h-4 w-4" />
-                  Review Before Fill
-                </CardTitle>
-                <CardDescription>
-                  Analyze the current application page, review suggestions, then apply
-                  only what you approve.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="rounded-xl border border-border/60 bg-muted/30 p-3">
-                    <p className="text-[11px] uppercase tracking-[0.16em] text-muted-foreground">
-                      Profile completeness
-                    </p>
-                    <p className="mt-2 text-2xl font-semibold">
-                      {completedSections}/{completeness.length}
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      Better completeness means better deterministic fills.
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-border/60 bg-muted/30 p-3">
-                    <p className="text-[11px] uppercase tracking-[0.16em] text-muted-foreground">
-                      Last site memory
-                    </p>
-                    <p className="mt-2 text-sm font-semibold">
-                      {latestHistory ? latestHistory.domain : "No runs yet"}
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      {latestHistory
-                        ? `${latestHistory.totalApplied} applied on ${latestHistory.ats}`
-                        : "Site history will appear after the first reviewed fill."}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex gap-2">
-                  <Button
-                    type="button"
-                    onClick={() => void handleAnalyze()}
-                    disabled={isAnalyzing}
-                    className="flex-1"
-                  >
-                    {isAnalyzing ? (
-                      <>
-                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                        Analyzing...
-                      </>
-                    ) : (
-                      <>
-                        <ScanSearch className="mr-2 h-4 w-4" />
-                        Analyze Current Form
-                      </>
-                    )}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => setActiveTab("profile")}
-                  >
-                    Improve Profile
-                  </Button>
-                </div>
-
-                {reviewSummary && (
-                  <div className="rounded-xl border border-border/70 bg-card p-3">
-                    <div className="flex items-center justify-between gap-3">
-                      <div>
-                        <p className="text-sm font-semibold">{reviewSummary.pageTitle}</p>
-                        <p className="text-xs text-muted-foreground">
-                          {normalizeDomain(reviewSummary.siteUrl)} • {reviewSummary.ats}
-                        </p>
-                      </div>
-                      <div className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
-                        {reviewSummary.totalFieldsDetected} fields detected
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {reviewSuggestions.length > 0 && (
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap gap-2">
-                      {(() => {
-                        const approvedCount = reviewSuggestions.filter((s) => s.accepted).length;
-                        const highConfidenceCount = reviewSuggestions.filter(
-                          (s) => s.accepted && s.confidence === "high",
-                        ).length;
-
-                        return (
-                          <>
-                            <Button
-                              type="button"
-                              onClick={() => void handleApplySuggestions("approved")}
-                              disabled={isApplying || approvedCount === 0}
-                            >
-                              {isApplying ? (
-                                <>
-                                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                                  Applying...
-                                </>
-                              ) : (
-                                `Fill Approved (${approvedCount})`
-                              )}
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="secondary"
-                              onClick={() => void handleApplySuggestions("high-confidence")}
-                              disabled={isApplying || highConfidenceCount === 0}
-                            >
-                              Fill High Confidence ({highConfidenceCount})
-                            </Button>
-                          </>
-                        );
-                      })()}
-                    </div>
-
-                    <div className="custom-scrollbar max-h-[360px] space-y-3 overflow-y-auto pr-1">
-                      {reviewSuggestions.map((suggestion) => {
-                        const isLong = suggestion.editedValue.length > 120;
-
-                        return (
-                          <div
-                            key={suggestion.fieldId}
-                            className="rounded-xl border border-border/70 bg-card p-3 transition-colors focus-within:border-primary/60"
-                          >
-                            <div className="mb-2 flex items-start justify-between gap-3">
-                              <div>
-                                <p className="text-sm font-semibold">{suggestion.label}</p>
-                                <p className="text-[11px] text-muted-foreground">
-                                  {suggestion.reason}
-                                </p>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateReviewSuggestion(suggestion.fieldId, {
-                                    accepted: !suggestion.accepted,
-                                  })
-                                }
-                                className={`rounded-full px-3 py-1 text-xs font-medium ${
-                                  suggestion.accepted
-                                    ? "bg-primary text-primary-foreground"
-                                    : "bg-muted text-muted-foreground"
-                                }`}
-                              >
-                                {suggestion.accepted ? "Accepted" : "Ignored"}
-                              </button>
-                            </div>
-
-                            <div className="mb-3 flex flex-wrap gap-2 text-[11px]">
-                              <span className="rounded-full bg-muted px-2 py-1">
-                                source: {suggestion.source}
-                              </span>
-                              <span className="rounded-full bg-muted px-2 py-1">
-                                confidence: {suggestion.confidence}
-                              </span>
-                              <span className="rounded-full bg-muted px-2 py-1">
-                                risk: {suggestion.riskLevel}
-                              </span>
-                              {suggestion.applyStatus === "applied" && (
-                                <span className="rounded-full bg-emerald-500/15 px-2 py-1 font-medium text-emerald-600 dark:text-emerald-400">
-                                  filled
-                                </span>
-                              )}
-                              {suggestion.applyStatus === "failed" && (
-                                <span className="rounded-full bg-red-500/15 px-2 py-1 font-medium text-red-600 dark:text-red-400">
-                                  failed
-                                </span>
-                              )}
-                            </div>
-
-                            {isLong ? (
-                              <Textarea
-                                value={suggestion.editedValue}
-                                onChange={(event) =>
-                                  updateReviewSuggestion(suggestion.fieldId, {
-                                    editedValue: event.target.value,
-                                  })
-                                }
-                                onFocus={() => void highlightFieldOnPage(suggestion.fieldId)}
-                                className="min-h-[110px] text-xs"
-                              />
-                            ) : (
-                              <Input
-                                value={suggestion.editedValue}
-                                onChange={(event) =>
-                                  updateReviewSuggestion(suggestion.fieldId, {
-                                    editedValue: event.target.value,
-                                  })
-                                }
-                                onFocus={() => void highlightFieldOnPage(suggestion.fieldId)}
-                              />
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </CardContent>
-            </Card>
-          </TabsContent>
-
-          <TabsContent value="profile" className="space-y-4">
-            <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="flex items-center gap-2 text-sm font-medium">
-                  <User className="w-4 h-4" />
-                  Candidate Profile
-                </CardTitle>
-                <CardDescription>
-                  CV and links power the profile. Structured fields refine and override it.
-                </CardDescription>
-              </CardHeader>
-              <CardContent
-                className={`custom-scrollbar space-y-4 overflow-y-auto pr-2 ${
-                  isEmbedded ? "max-h-[500px]" : "max-h-[450px]"
-                }`}
-              >
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {completeness.map((item) => (
-                    <div
-                      key={item.label}
-                      className="rounded-xl border border-border/60 bg-muted/30 p-3"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-sm font-medium">{item.label}</span>
-                        {item.done ? (
-                          <BadgeCheck className="h-4 w-4 text-primary" />
-                        ) : (
-                          <CircleAlert className="h-4 w-4 text-muted-foreground" />
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="rounded-xl border border-border/60 bg-muted/30 p-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <p className="text-sm font-semibold">Manual overrides</p>
-                      <p className="text-xs text-muted-foreground">
-                        Locked fields keep your manual edits during profile regeneration.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        form.setValue("preferManualOverrides", !values.preferManualOverrides)
-                      }
-                      className={`rounded-full px-3 py-1 text-xs font-medium ${
-                        values.preferManualOverrides
-                          ? "bg-primary text-primary-foreground"
-                          : "bg-muted text-muted-foreground"
-                      }`}
-                    >
-                      {values.preferManualOverrides ? "Enabled" : "Disabled"}
-                    </button>
-                  </div>
-                  <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground">
-                    <span>
-                      {storageState?.profile.lockedFields.length ?? 0} locked fields
-                    </span>
+          <div className="flex shrink-0 items-center gap-1">
+            <ModeToggle />
+            {embedded && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
                     <Button
                       type="button"
                       variant="ghost"
-                      onClick={() => void handleUnlockOverrides()}
-                      className="h-8 px-2"
-                    >
-                      <Lock className="mr-2 h-3 w-3" />
-                      Unlock all
-                    </Button>
-                  </div>
-                </div>
+                      size="icon-sm"
+                      onClick={minimizeWidget}
+                      aria-label="Minimize widget"
+                    />
+                  }
+                >
+                  <MinimizeIcon />
+                </TooltipTrigger>
+                <TooltipContent>Minimize</TooltipContent>
+              </Tooltip>
+            )}
+          </div>
+        </header>
 
-                <Accordion type="single" collapsible className="w-full">
-                  <AccordionItem value="sources">
-                    <AccordionTrigger className="text-xs font-semibold hover:no-underline">
-                      <div className="flex items-center gap-2">
-                        <Sparkles className="w-3 h-3" /> Onboarding Sources
-                      </div>
-                    </AccordionTrigger>
-                    <AccordionContent className="space-y-3 pt-1 px-1">
-                      <div className="grid gap-2">
-                        <Label className="text-[10px]">Resume</Label>
-                        <Textarea
-                          {...form.register("rawSources.resume")}
-                          placeholder="Paste the full CV text here..."
-                          className="min-h-[140px] text-xs"
-                        />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">LinkedIn URL</Label>
-                        <Input
-                          {...form.register("rawSources.linkedin")}
-                          placeholder="linkedin.com/in/..."
-                        />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">GitHub URL</Label>
-                        <Input
-                          {...form.register("rawSources.github")}
-                          placeholder="github.com/..."
-                        />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">Portfolio URL</Label>
-                        <Input
-                          {...form.register("rawSources.portfolio")}
-                          placeholder="portfolio.dev"
-                        />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">Notes</Label>
-                        <Textarea
-                          {...form.register("rawSources.notes")}
-                          placeholder="Extra context, availability, preferred markets..."
-                          className="min-h-[70px] text-xs"
-                        />
-                      </div>
-                      <div className="flex gap-2">
+        <form
+          onSubmit={form.handleSubmit(flow.saveProfile)}
+          noValidate
+          className="flex min-h-0 flex-1 flex-col"
+        >
+          <Tabs
+            value={activeTab}
+            onValueChange={(value) => setActiveTab(value as TabValue)}
+            className="flex min-h-0 flex-1 flex-col gap-3 px-4 py-3"
+          >
+            <TabsList className="w-full">
+              <TabsTrigger value="fill">Fill</TabsTrigger>
+              <TabsTrigger value="profile">Profile</TabsTrigger>
+              <TabsTrigger value="settings">Settings</TabsTrigger>
+            </TabsList>
+
+            <ScrollArea className="min-h-0 flex-1">
+              <div className="flex flex-col gap-3 pr-2 pb-1">
+                <TabsContent value="fill" className="flex flex-col gap-3">
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Review before fill</CardTitle>
+                      <CardDescription>
+                        Analyze the current page, review each suggestion, then apply only what
+                        you approve.
+                      </CardDescription>
+                      <CardAction>
                         <Button
                           type="button"
-                          className="flex-1"
-                          onClick={() => void handleGenerateProfile()}
-                          disabled={isGeneratingProfile}
+                          variant="ghost"
+                          size="sm"
+                          onClick={handleGenerateProfile}
+                          disabled={flow.isGeneratingProfile}
                         >
-                          {isGeneratingProfile ? (
+                          {flow.isGeneratingProfile && (
+                            <Spinner data-icon="inline-start" />
+                          )}
+                          Improve profile
+                        </Button>
+                      </CardAction>
+                    </CardHeader>
+
+                    <CardContent className="flex flex-col gap-3">
+                      <ProfileCompleteness sections={completeness} />
+
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <div className="flex flex-col gap-1 rounded-lg border border-border/60 px-3 py-2">
+                          <span className="text-[0.7rem] tracking-wide text-muted-foreground uppercase">
+                            Last site memory
+                          </span>
+                          <span className="truncate text-sm font-medium">
+                            {latestHistory ? latestHistory.domain : "No runs yet"}
+                          </span>
+                          <span className="text-xs text-muted-foreground">
+                            {latestHistory
+                              ? `${latestHistory.totalApplied} applied on ${latestHistory.ats}`
+                              : "Appears after your first reviewed fill."}
+                          </span>
+                        </div>
+                        <div className="flex flex-col gap-1 rounded-lg border border-border/60 px-3 py-2">
+                          <span className="text-[0.7rem] tracking-wide text-muted-foreground uppercase">
+                            Pending review
+                          </span>
+                          <span className="text-sm font-medium tabular-nums">
+                            {flow.approvedCount} of {flow.reviewSuggestions.length} approved
+                          </span>
+                          <span className="text-xs text-muted-foreground">
+                            {flow.highConfidenceCount} high-confidence suggestions
+                          </span>
+                        </div>
+                      </div>
+
+                      <ToggleGroup
+                        value={[fillMode]}
+                        onValueChange={(value) => {
+                          const next = value[0];
+                          if (next) setFillMode(next as FillMode);
+                        }}
+                        variant="outline"
+                        size="sm"
+                        className="w-full"
+                      >
+                        {FILL_MODES.map((item) => (
+                          <ToggleGroupItem key={item.value} value={item.value} className="flex-1">
+                            {item.icon}
+                            {item.label}
+                          </ToggleGroupItem>
+                        ))}
+                      </ToggleGroup>
+
+                      <FieldDescription>
+                        {FILL_MODES.find((item) => item.value === fillMode)?.hint}
+                      </FieldDescription>
+
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          type="button"
+                          onClick={() => void flow.analyzeCurrentForm(fillMode)}
+                          disabled={flow.isAnalyzing}
+                          className="flex-1"
+                        >
+                          {flow.isAnalyzing ? (
                             <>
-                              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                              Generating...
+                              <Spinner data-icon="inline-start" />
+                              Analyzing
                             </>
                           ) : (
                             <>
-                              <Sparkles className="mr-2 h-4 w-4" />
-                              Generate Profile
+                              <ScanSearchIcon data-icon="inline-start" />
+                              Analyze current form
                             </>
                           )}
                         </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() =>
+                            void flow.applySuggestions("high-confidence")
+                          }
+                          disabled={
+                            flow.isApplying || flow.highConfidenceCount === 0
+                          }
+                        >
+                          {flow.isApplying && <Spinner data-icon="inline-start" />}
+                          Fill high confidence ({flow.highConfidenceCount})
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          onClick={() => void flow.applySuggestions("approved")}
+                          disabled={flow.isApplying || flow.approvedCount === 0}
+                        >
+                          Fill approved ({flow.approvedCount})
+                        </Button>
                       </div>
-                      <p className="text-[11px] text-muted-foreground">
-                        Generated at:{" "}
-                        {storageState?.profile.generatedAt
-                          ? new Date(storageState.profile.generatedAt).toLocaleString()
-                          : "Never"}
-                      </p>
-                    </AccordionContent>
-                  </AccordionItem>
+                    </CardContent>
 
-                  <AccordionItem value="basics">
-                    <AccordionTrigger className="text-xs font-semibold hover:no-underline">
-                      <div className="flex items-center gap-2">
-                        <User className="w-3 h-3" /> Identity & Contact
-                      </div>
-                    </AccordionTrigger>
-                    <AccordionContent className="space-y-3 pt-1 px-1">
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">Full Name</Label>
-                        <Input {...form.register("structuredProfile.fullName")} />
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div className="grid gap-1">
-                          <Label className="text-[10px]">Email</Label>
-                          <Input {...form.register("structuredProfile.email")} />
-                        </div>
-                        <div className="grid gap-1">
-                          <Label className="text-[10px]">Phone</Label>
-                          <Input {...form.register("structuredProfile.phone")} />
-                        </div>
-                      </div>
-                    </AccordionContent>
-                  </AccordionItem>
+                    {flow.reviewSummary && (
+                      <CardFooter className="flex flex-wrap items-center gap-2">
+                        <span className="min-w-0 flex-1 truncate text-sm font-medium">
+                          {flow.reviewSummary.pageTitle}
+                        </span>
+                        <span className="text-xs text-muted-foreground">
+                          {normalizeDomain(flow.reviewSummary.siteUrl)}
+                        </span>
+                        <Badge variant="secondary">{flow.reviewSummary.ats}</Badge>
+                        <Badge>
+                          {flow.reviewSummary.totalFieldsDetected} fields detected
+                        </Badge>
+                      </CardFooter>
+                    )}
+                  </Card>
 
-                  <AccordionItem value="socials">
-                    <AccordionTrigger className="text-xs font-semibold hover:no-underline">
-                      <div className="flex items-center gap-2">
-                        <Settings className="w-3 h-3" /> Public Links
-                      </div>
-                    </AccordionTrigger>
-                    <AccordionContent className="space-y-3 pt-1 px-1">
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">LinkedIn</Label>
-                        <Input {...form.register("structuredProfile.linkedin")} />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">GitHub</Label>
-                        <Input {...form.register("structuredProfile.github")} />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">Portfolio</Label>
-                        <Input {...form.register("structuredProfile.portfolio")} />
-                      </div>
-                    </AccordionContent>
-                  </AccordionItem>
+                  {flow.reviewSuggestions.length === 0 ? (
+                    <Empty>
+                      <EmptyHeader>
+                        <EmptyMedia variant="icon" />
+                        <EmptyTitle>No suggestions yet</EmptyTitle>
+                        <EmptyDescription>
+                          Run the analysis on a job application page to see field by field
+                          suggestions here.
+                        </EmptyDescription>
+                      </EmptyHeader>
+                    </Empty>
+                  ) : (
+                    <ul className="flex flex-col gap-2">
+                      {flow.reviewSuggestions.map((suggestion) => (
+                        <li key={suggestion.fieldId}>
+                          <SuggestionReviewItem
+                            suggestion={suggestion}
+                            onAcceptedChange={(fieldId, accepted) =>
+                              flow.updateSuggestion(fieldId, { accepted })
+                            }
+                            onValueChange={(fieldId, value) =>
+                              flow.updateSuggestion(fieldId, { editedValue: value })
+                            }
+                            onFocusField={(fieldId) =>
+                              void flow.focusFieldOnPage(fieldId)
+                            }
+                          />
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </TabsContent>
 
-                  <AccordionItem value="location">
-                    <AccordionTrigger className="text-xs font-semibold hover:no-underline">
-                      <div className="flex items-center gap-2">
-                        <MapPin className="w-3 h-3" /> Location
-                      </div>
-                    </AccordionTrigger>
-                    <AccordionContent className="grid grid-cols-2 gap-3 pt-1 px-1">
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">City</Label>
-                        <Input {...form.register("structuredProfile.city")} />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">State</Label>
-                        <Input {...form.register("structuredProfile.state")} />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">Country</Label>
-                        <Input {...form.register("structuredProfile.country")} />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">Zip Code</Label>
-                        <Input {...form.register("structuredProfile.zipCode")} />
-                      </div>
-                    </AccordionContent>
-                  </AccordionItem>
+                <TabsContent value="profile" className="flex flex-col gap-3">
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Candidate profile</CardTitle>
+                      <CardDescription>
+                        The CV and links power the profile. Structured fields refine it and
+                        survive regeneration.
+                      </CardDescription>
+                    </CardHeader>
 
-                  <AccordionItem value="professional">
-                    <AccordionTrigger className="text-xs font-semibold hover:no-underline">
-                      <div className="flex items-center gap-2">
-                        <Briefcase className="w-3 h-3" /> Professional
-                      </div>
-                    </AccordionTrigger>
-                    <AccordionContent className="space-y-3 pt-1 px-1">
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">Current Role</Label>
-                        <Input {...form.register("structuredProfile.currentRole")} />
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div className="grid gap-1">
-                          <Label className="text-[10px]">Years Exp.</Label>
-                          <Input {...form.register("structuredProfile.yearsOfExperience")} />
-                        </div>
-                        <div className="grid gap-1">
-                          <Label className="text-[10px]">Notice Period</Label>
-                          <Input {...form.register("structuredProfile.noticePeriod")} />
-                        </div>
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">Salary Expectation</Label>
-                        <Input {...form.register("structuredProfile.salaryExpectation")} />
-                      </div>
-                    </AccordionContent>
-                  </AccordionItem>
+                    <CardContent className="flex flex-col gap-4">
+                      <ProfileCompleteness sections={completeness} />
 
-                  <AccordionItem value="education">
-                    <AccordionTrigger className="text-xs font-semibold hover:no-underline">
-                      <div className="flex items-center gap-2">
-                        <GraduationCap className="w-3 h-3" /> Education
-                      </div>
-                    </AccordionTrigger>
-                    <AccordionContent className="space-y-3 pt-1 px-1">
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">Highest Degree</Label>
-                        <Input {...form.register("structuredProfile.highestDegree")} />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">University</Label>
-                        <Input {...form.register("structuredProfile.university")} />
-                      </div>
-                      <div className="grid gap-1">
-                        <Label className="text-[10px]">English Level</Label>
-                        <Input {...form.register("structuredProfile.englishLevel")} />
-                      </div>
-                    </AccordionContent>
-                  </AccordionItem>
-                </Accordion>
+                      <Field
+                        orientation="horizontal"
+                        className="rounded-lg border border-border/60 px-3 py-2"
+                      >
+                        <FieldContent>
+                          <FieldLabel htmlFor="prefer-manual-overrides">
+                            Keep manual overrides
+                          </FieldLabel>
+                          <FieldDescription>
+                            Locked fields keep your edits. {lockedFieldCount} locked.
+                          </FieldDescription>
+                        </FieldContent>
+                        <Switch
+                          id="prefer-manual-overrides"
+                          checked={values.preferManualOverrides}
+                          onCheckedChange={(checked) =>
+                            form.setValue("preferManualOverrides", Boolean(checked))
+                          }
+                        />
+                      </Field>
 
-                <Button type="submit" className="w-full sticky bottom-0 shadow-lg mt-2">
-                  Save Profile
-                </Button>
-              </CardContent>
-            </Card>
+                      <Separator />
 
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-sm font-medium">
-                  <History className="w-4 h-4" />
-                  Local Site Memory
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                {(storageState?.history ?? []).length === 0 ? (
-                  <p className="text-xs text-muted-foreground">
-                    No local history yet. Review and apply a form once to start building
-                    site memory.
-                  </p>
-                ) : (
-                  storageState?.history.slice(0, 4).map((entry) => (
-                    <div
-                      key={entry.key}
-                      className="rounded-xl border border-border/60 bg-muted/30 p-3 text-xs"
-                    >
-                      <p className="font-semibold">
-                        {entry.domain} • {entry.ats}
-                      </p>
-                      <p className="text-muted-foreground">
-                        {entry.totalApplied}/{entry.totalSuggestions} applied
-                      </p>
-                    </div>
-                  ))
-                )}
-              </CardContent>
-            </Card>
-          </TabsContent>
+                      <FieldGroup>
+                        <FieldLegend variant="label">Onboarding sources</FieldLegend>
+                        <ProfileFieldSet groups={SOURCE_GROUPS} form={form} />
+                      </FieldGroup>
+                    </CardContent>
 
-          <TabsContent value="settings">
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-sm font-medium">
-                  <Settings className="w-4 h-4" />
-                  AI Settings
-                </CardTitle>
-                <CardDescription>
-                  All data stays local except requests sent to the configured Gemini
-                  model.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="grid gap-2">
-                  <Label htmlFor="api-key">Gemini API Key</Label>
-                  <Input
-                    id="api-key"
-                    type="password"
-                    placeholder="Enter your API key"
-                    {...form.register("apiKey")}
-                  />
-                </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="model-select">AI Model</Label>
-                  <select
-                    id="model-select"
-                    {...form.register("model")}
-                    className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <option value="gemini-2.5-flash">
-                      Gemini 2.5 Flash (Recommended)
-                    </option>
-                    <option value="gemini-2.5-flash-lite">
-                      Gemini 2.5 Flash-Lite (Cheapest)
-                    </option>
-                    <option value="gemini-2.5-pro">
-                      Gemini 2.5 Pro (Best quality)
-                    </option>
-                  </select>
-                </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="custom-prompt">Custom Instructions</Label>
-                  <Textarea
-                    id="custom-prompt"
-                    placeholder="e.g. keep answers concise and avoid generic claims."
-                    {...form.register("customPrompt")}
-                    className="min-h-[100px] text-xs"
-                  />
-                </div>
-                <Button type="submit" className="w-full">
-                  Save Settings
-                </Button>
-              </CardContent>
-            </Card>
-          </TabsContent>
-        </Tabs>
-      </form>
-      <Toaster position="bottom-center" richColors />
-    </div>
+                    <CardFooter className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs text-muted-foreground">
+                        {flow.storageState?.profile.generatedAt
+                          ? `Generated ${new Date(
+                              flow.storageState.profile.generatedAt,
+                            ).toLocaleString()}`
+                          : "Never generated"}
+                      </span>
+                      <div className="flex gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void flow.unlockOverrides()}
+                          disabled={lockedFieldCount === 0}
+                        >
+                          Unlock all
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={handleGenerateProfile}
+                          disabled={flow.isGeneratingProfile}
+                        >
+                          {flow.isGeneratingProfile && (
+                            <Spinner data-icon="inline-start" />
+                          )}
+                          Generate profile
+                        </Button>
+                        <Button type="submit" size="sm" disabled={!flow.isHydrated}>
+                          Save profile
+                        </Button>
+                      </div>
+                    </CardFooter>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Structured fields</CardTitle>
+                      <CardDescription>
+                        These values fill matching fields on application forms.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <ProfileFieldSet groups={PROFILE_GROUPS} form={form} />
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Local site memory</CardTitle>
+                      <CardDescription>
+                        Remembers how each site behaved on your last reviewed run.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      {history.length === 0 ? (
+                        <Empty>
+                          <EmptyHeader>
+                            <EmptyTitle>No history yet</EmptyTitle>
+                            <EmptyDescription>
+                              Review and apply a form once to start building site memory.
+                            </EmptyDescription>
+                          </EmptyHeader>
+                        </Empty>
+                      ) : (
+                        <ul className="flex flex-col gap-1.5">
+                          {history.slice(0, 4).map((entry) => (
+                            <li
+                              key={entry.key}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2 text-xs"
+                            >
+                              <span className="min-w-0 flex-1 truncate font-medium">
+                                {entry.domain}
+                              </span>
+                              <Badge variant="outline">{entry.ats}</Badge>
+                              <span className="shrink-0 tabular-nums text-muted-foreground">
+                                {entry.totalApplied}/{entry.totalSuggestions} applied
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </CardContent>
+                  </Card>
+                </TabsContent>
+
+                <TabsContent value="settings" className="flex flex-col gap-3">
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>AI settings</CardTitle>
+                      <CardDescription>
+                        Everything stays local except requests sent to the Gemini model you
+                        configure.
+                      </CardDescription>
+                    </CardHeader>
+
+                    <CardContent className="flex flex-col gap-4">
+                      <Field>
+                        <FieldLabel htmlFor="gemini-api-key">
+                          Gemini API key
+                        </FieldLabel>
+                        <Input
+                          id="gemini-api-key"
+                          type="password"
+                          autoComplete="off"
+                          placeholder="Enter your API key"
+                          className="font-mono"
+                          {...form.register("apiKey")}
+                        />
+                        <FieldDescription>
+                          Stored in chrome.storage.local and only sent to Google AI.
+                        </FieldDescription>
+                      </Field>
+
+                      <Field>
+                        <FieldLabel htmlFor="ai-model">AI model</FieldLabel>
+                        <Select
+                          items={MODEL_ITEMS}
+                          value={values.model}
+                          onValueChange={(value) => {
+                            if (typeof value === "string") {
+                              form.setValue("model", value, { shouldDirty: true });
+                            }
+                          }}
+                        >
+                          <SelectTrigger id="ai-model" className="w-full">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectGroup>
+                              {MODEL_ITEMS.map((model) => (
+                                <SelectItem key={model.value} value={model.value}>
+                                  {model.label}
+                                </SelectItem>
+                              ))}
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+
+                      <Field>
+                        <FieldLabel htmlFor="custom-prompt">
+                          Custom instructions
+                        </FieldLabel>
+                        <Textarea
+                          id="custom-prompt"
+                          rows={4}
+                          placeholder="e.g. keep answers concise and avoid generic claims."
+                          className="text-xs"
+                          {...form.register("customPrompt")}
+                        />
+                      </Field>
+
+                      {!values.apiKey && (
+                        <Alert>
+                          <AlertTitle>Deterministic rules only</AlertTitle>
+                          <AlertDescription>
+                            Without an API key the extension still fills fields using your
+                            profile and local rules.
+                          </AlertDescription>
+                        </Alert>
+                      )}
+                      <StoredAnswers />
+                    </CardContent>
+
+                    <CardFooter className="justify-end">
+                      <Button type="submit" disabled={!flow.isHydrated}>
+                        Save settings
+                      </Button>
+                    </CardFooter>
+                  </Card>
+                </TabsContent>
+              </div>
+            </ScrollArea>
+          </Tabs>
+        </form>
+      </div>
+
+      <Toaster />
+    </TooltipProvider>
   );
 }

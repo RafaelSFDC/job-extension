@@ -1,3 +1,5 @@
+import { readCurrentValue, readRadioGroupValue } from "../lib/field-capture";
+
 const DEV_PORT = 5173;
 const WIDGET_STORAGE_KEY = "floatingWidgetState";
 const WIDGET_DATASET_KEY = "jobExtensionFieldId";
@@ -7,6 +9,13 @@ const WIDGET_PANEL_WIDTH = 420;
 const WIDGET_PANEL_HEIGHT = 680;
 const WIDGET_MARGIN = 16;
 const WIDGET_GAP = 12;
+const LEARN_IDLE_MS = 8_000;
+
+type LearnableAnswer = {
+  label: string;
+  value: string;
+  riskLevel: "low" | "medium" | "high";
+};
 
 type WidgetState = {
   isOpen: boolean;
@@ -32,6 +41,7 @@ type FieldDescriptor = {
   group: string;
   componentKind: string;
   riskLevel: "low" | "medium" | "high";
+  currentValue: string;
 };
 
 type IncomingMessage = {
@@ -106,6 +116,64 @@ chrome.runtime.onMessage.addListener(
   },
 );
 
+/**
+ * Learns from what the candidate actually left on the page.
+ *
+ * Runs on submission and on a long idle window, because the moment a value
+ * becomes trustworthy is when the user stopped editing it. This is the only
+ * place that can report values the extension did not write, which is what makes
+ * it worth learning from rather than a copy of what we just applied.
+ */
+function collectLearnableAnswers(): LearnableAnswer[] {
+  const seenRadioGroups = new Set<string>();
+  const answers: LearnableAnswer[] = [];
+
+  for (const descriptor of scanFields()) {
+    const value = descriptor.currentValue.trim();
+    const label = descriptor.label || descriptor.placeholder || descriptor.name;
+    if (!value || !label) continue;
+    if (descriptor.type === "password") continue;
+
+    if (descriptor.type === "radio") {
+      if (seenRadioGroups.has(descriptor.id)) continue;
+      seenRadioGroups.add(descriptor.id);
+    }
+
+    answers.push({
+      label,
+      value,
+      riskLevel: descriptor.riskLevel,
+    });
+  }
+
+  return answers;
+}
+
+function reportLearnedAnswers() {
+  const answers = collectLearnableAnswers();
+  if (!answers.length) return;
+
+  try {
+    chrome.runtime.sendMessage(
+      {
+        action: "REMEMBER_ANSWERS",
+        payload: {
+          siteUrl: window.location.href,
+          ats: detectATSProvider(),
+          answers,
+        },
+      },
+      () => {
+        // The background may be asleep; a dropped report is retried on the
+        // next submit or idle window, so failure here is not worth surfacing.
+        void chrome.runtime.lastError;
+      },
+    );
+  } catch {
+    // Extension context invalidated during reload.
+  }
+}
+
 if (document.body) {
   void ensureWidget();
 } else {
@@ -117,6 +185,25 @@ if (document.body) {
     { once: true },
   );
 }
+
+document.addEventListener(
+  "submit",
+  () => {
+    // Let the page's own handlers settle so we read post-submit values.
+    window.setTimeout(reportLearnedAnswers, 0);
+  },
+  true,
+);
+
+let learnIdleTimer: number | undefined;
+document.addEventListener(
+  "input",
+  () => {
+    if (learnIdleTimer) window.clearTimeout(learnIdleTimer);
+    learnIdleTimer = window.setTimeout(reportLearnedAnswers, LEARN_IDLE_MS);
+  },
+  true,
+);
 
 window.addEventListener("resize", () => {
   if (!widgetReady || !widgetState) return;
@@ -584,6 +671,8 @@ function describeField(
   el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
 ): FieldDescriptor {
   const label = resolveFieldLabel(el);
+  const context = collectFieldContext(el);
+  const group = collectFieldGroup(el, label);
   const fieldId =
     el.id ||
     el.name ||
@@ -611,10 +700,11 @@ function describeField(
             }))
             .filter((option) => option.value || option.text)
         : undefined,
-    context: collectFieldContext(el),
-    group: collectFieldGroup(el, label),
+    context,
+    group,
     componentKind: detectComponentKind(el),
-    riskLevel: inferRiskLevel(label, collectFieldContext(el), el.type),
+    riskLevel: inferRiskLevel(label, context, el.type),
+    currentValue: readCurrentValue(el),
   };
 }
 
@@ -656,6 +746,7 @@ function describeRadioGroup(firstRadio: HTMLInputElement): FieldDescriptor {
     group,
     componentKind: "radio-group",
     riskLevel: inferRiskLevel(label, context, "radio"),
+    currentValue: readRadioGroupValue(radios, getControlLabel),
   };
 }
 
