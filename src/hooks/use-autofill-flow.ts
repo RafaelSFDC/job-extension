@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FieldValues, UseFormReturn } from "react-hook-form";
 
 import {
@@ -18,34 +18,29 @@ import {
   mapStateToFormValues,
   type ProfileFormValues,
 } from "@/lib/profile-schema";
-import { getStorageState, saveStorageState } from "@/lib/storage";
+import {
+  getStorageState,
+  subscribeStorageState,
+  updateStorageState,
+} from "@/lib/storage";
+import {
+  loadReviewSession,
+  saveReviewSession,
+  subscribeReviewSession,
+} from "@/lib/review-session";
+import type { ReviewSuggestion, ReviewSummary } from "@/lib/review-types";
 import {
   DEFAULT_MODEL,
   PROFILE_KEYS,
   type AppStorageState,
   type FillMode,
-  type FillSuggestion,
   type SiteHistoryEntry,
   type StructuredProfile,
   type StructuredProfileKey,
 } from "@/lib/types";
 import { toast } from "@/components/ui/toast";
 
-export type ReviewSuggestion = FillSuggestion & {
-  accepted: boolean;
-  editedValue: string;
-  originalValue: string;
-  applyStatus: "applied" | "failed" | null;
-};
-
-export type ReviewSummary = {
-  pageTitle: string;
-  siteUrl: string;
-  ats: string;
-  totalFieldsDetected: number;
-  /** The tab that was analyzed; apply/highlight must target it, not "whatever is active now". */
-  tabId: number;
-};
+export type { ReviewSuggestion, ReviewSummary } from "@/lib/review-types";
 
 function toErrorMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
@@ -74,7 +69,12 @@ function collectDirtyProfileKeys(
   return PROFILE_KEYS.filter((key) => Boolean(dirtyStructured?.[key]));
 }
 
-export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormReturn<TFieldValues>) {
+export function useAutofillFlow<TFieldValues extends FieldValues>(
+  form: UseFormReturn<TFieldValues>,
+  contextTabId: number | null = null,
+  contextTabIdReady = true,
+  contextPageUrl: string | null = null,
+) {
   const [storageState, setStorageState] = useState<AppStorageState | null>(null);
   const [isHydrated, setIsHydrated] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -82,6 +82,12 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
   const [isGeneratingProfile, setIsGeneratingProfile] = useState(false);
   const [reviewSuggestions, setReviewSuggestions] = useState<ReviewSuggestion[]>([]);
   const [reviewSummary, setReviewSummary] = useState<ReviewSummary | null>(null);
+  const [fillMode, setFillMode] = useState<FillMode>("memory");
+  const [sessionReady, setSessionReady] = useState(false);
+  // A run started in this context always wins over a restored session.
+  const analysisStartedRef = useRef(false);
+  const analysisActiveRef = useRef(false);
+
   useEffect(() => {
     let cancelled = false;
 
@@ -107,12 +113,118 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
     };
   }, [form]);
 
+  // Keep storageState in step with writes made by other widget instances.
+  // The form is intentionally not reset: it holds the user's draft.
+  useEffect(
+    () =>
+      subscribeStorageState((next) => {
+        setStorageState((current) =>
+          current && JSON.stringify(current) === JSON.stringify(next)
+            ? current
+            : next,
+        );
+      }),
+    [],
+  );
+
+  // Restore a review that survived closing the widget, and follow updates
+  // made by another open instance.
+  useEffect(() => {
+    // Wait until the hosting tab id is known, so the right session is read.
+    if (!contextTabIdReady) return;
+
+    let cancelled = false;
+
+    loadReviewSession(contextTabId).then((session) => {
+      if (cancelled) return;
+
+      // Do not overwrite a run that already started in this context, and drop
+      // a session recorded for a different tab or a different page (the tab id
+      // survives navigation, the page does not).
+      const sameTab =
+        contextTabId === null ||
+        session?.summary == null ||
+        session.summary.tabId === contextTabId;
+      const samePage =
+        contextPageUrl === null ||
+        session?.summary == null ||
+        pageIdentity(session.summary.siteUrl) === pageIdentity(contextPageUrl);
+
+      const isCompatible =
+        session !== null && !analysisStartedRef.current && sameTab && samePage;
+
+      if (isCompatible && session) {
+        setReviewSuggestions((current) =>
+          current.length ? current : session.suggestions,
+        );
+        setReviewSummary((current) => current ?? session.summary);
+        // Only restore the mode while it is still the untouched default.
+        setFillMode((current) => (current === "memory" ? session.fillMode : current));
+      }
+
+      setSessionReady(true);
+    });
+
+    const unsubscribe = subscribeReviewSession(contextTabId, (session) => {
+      // Never replace an analysis/apply that is in flight here.
+      if (analysisActiveRef.current) return;
+
+      setReviewSuggestions(session.suggestions);
+      setReviewSummary(session.summary);
+      setFillMode(session.fillMode);
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [contextTabId, contextTabIdReady, contextPageUrl]);
+
+  // Persist the review (debounced). Content dedupe inside saveReviewSession
+  // prevents two instances from echoing each other forever.
+  useEffect(() => {
+    if (!isHydrated || !sessionReady) return;
+    // An empty review is never worth persisting: this also keeps a failed
+    // analysis from wiping the previous stored session.
+    if (!reviewSuggestions.length && !reviewSummary) return;
+
+    const timer = window.setTimeout(() => {
+      // Do not persist the cleared state of a run that is still in flight:
+      // it would wipe this tab's saved review and other open instances.
+      if (analysisActiveRef.current) return;
+
+      void saveReviewSession(contextTabId, {
+        suggestions: reviewSuggestions,
+        summary: reviewSummary,
+        fillMode,
+        savedAt: new Date().toISOString(),
+      });
+    }, 300);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    reviewSuggestions,
+    reviewSummary,
+    fillMode,
+    isHydrated,
+    sessionReady,
+    contextTabId,
+    // Re-run when a run finishes so its final state (e.g. apply statuses)
+    // is persisted even though the ref guard blocked the in-flight save.
+    isAnalyzing,
+    isApplying,
+  ]);
+
   const persist = useCallback(
     async (
       values: ProfileFormValues,
-      lockedFields: StructuredProfileKey[],
+      lockedFieldsUpdater: (
+        current: StructuredProfileKey[],
+      ) => StructuredProfileKey[],
       generatedAt: string | null,
-      history: SiteHistoryEntry[],
+      historyUpdater: (history: SiteHistoryEntry[]) => SiteHistoryEntry[] = (
+        history,
+      ) => history,
     ) => {
       if (!storageState) {
         throw new Error(
@@ -120,18 +232,23 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
         );
       }
 
-      const nextState: AppStorageState = {
+      // Read-modify-write under a cross-context lock: another widget instance
+      // cannot overwrite the history or locks we are merging here.
+      const nextState = await updateStorageState((current) => ({
         version: 1,
         settings: {
           apiKey: values.apiKey || "",
           model: values.model || DEFAULT_MODEL,
           customPrompt: values.customPrompt || "",
         },
-        profile: buildCandidateProfile(values, lockedFields, generatedAt),
-        history,
-      };
+        profile: buildCandidateProfile(
+          values,
+          lockedFieldsUpdater(current.profile.lockedFields),
+          generatedAt,
+        ),
+        history: historyUpdater(current.history ?? []).slice(0, 12),
+      }));
 
-      await saveStorageState(nextState);
       setStorageState(nextState);
     },
     [storageState],
@@ -143,11 +260,6 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
         const dirtyKeys = collectDirtyProfileKeys(
           form.formState.dirtyFields as Partial<Record<keyof ProfileFormValues, unknown>>,
         );
-        const currentLocked = storageState?.profile.lockedFields ?? [];
-        const lockedFields = values.preferManualOverrides
-          ? [...new Set([...currentLocked, ...dirtyKeys])]
-          : [];
-
         const normalizedValues: ProfileFormValues = {
           ...values,
           structuredProfile: {
@@ -160,9 +272,13 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
 
         await persist(
           normalizedValues,
-          lockedFields,
+          // Union with the latest persisted locks inside the lock, so two
+          // instances saving different dirty fields do not lose each other.
+          (current) =>
+            normalizedValues.preferManualOverrides
+              ? [...new Set([...current, ...dirtyKeys])]
+              : [],
           storageState?.profile.generatedAt ?? null,
-          storageState?.history ?? [],
         );
         form.reset(normalizedValues as unknown as TFieldValues);
         toast.add({ title: "Profile and settings saved.", type: "success" });
@@ -197,13 +313,18 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
       }
 
       // Never show stale suggestions from a previous page/run.
+      analysisStartedRef.current = true;
+      analysisActiveRef.current = true;
       setReviewSuggestions([]);
       setReviewSummary(null);
       setIsAnalyzing(true);
 
       try {
-        const tab = await getActiveTab();
-        if (!tab.id) throw new Error("No active tab found.");
+        // Prefer the tab hosting this widget; the active tab is only a
+        // fallback when the widget runs standalone.
+        const tab =
+          contextTabId !== null ? await getTab(contextTabId) : await getActiveTab();
+        if (!tab?.id) throw new Error("No active tab found.");
         const tabId = tab.id;
         const scanResponse = await scanTabPage(tabId);
 
@@ -299,9 +420,10 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
         });
       } finally {
         setIsAnalyzing(false);
+        analysisActiveRef.current = false;
       }
     },
-    [form, storageState],
+    [contextTabId, form, storageState],
   );
 
   const applySuggestions = useCallback(
@@ -323,6 +445,7 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
         return;
       }
 
+      analysisActiveRef.current = true;
       setIsApplying(true);
 
       try {
@@ -423,16 +546,13 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
             .map((suggestion) => suggestion.label),
         };
 
-        const nextHistory = [
-          entry,
-          ...(storageState?.history ?? []).filter((item) => item.key !== entry.key),
-        ].slice(0, 12);
-
         await persist(
           form.getValues() as unknown as ProfileFormValues,
-          storageState?.profile.lockedFields ?? [],
+          // Applying does not touch manual locks.
+          (current) => current,
           storageState?.profile.generatedAt ?? null,
-          nextHistory,
+          (history) =>
+            [entry, ...history.filter((item) => item.key !== entry.key)],
         );
 
         toast.add({
@@ -449,6 +569,7 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
         });
       } finally {
         setIsApplying(false);
+        analysisActiveRef.current = false;
       }
     },
     [form, persist, reviewSuggestions, reviewSummary, storageState],
@@ -509,9 +630,9 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
       form.reset(nextValues as unknown as TFieldValues);
       await persist(
         nextValues,
-        lockedFields,
+        // Generation preserves whatever locks exist at write time.
+        (current) => current,
         response.generatedAt ?? new Date().toISOString(),
-        storageState?.history ?? [],
       );
       toast.add({ title: "Profile generated from CV and links.", type: "success" });
     } catch (error) {
@@ -538,7 +659,7 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
   const focusFieldOnPage = useCallback(
     async (fieldId: string) => {
       const tabId = reviewSummary?.tabId;
-      if (!tabId) return;
+      if (tabId == null) return;
 
       try {
         await highlightFieldOnPage(tabId, fieldId);
@@ -567,12 +688,7 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
         },
       };
 
-      await persist(
-        values,
-        [],
-        storageState.profile.generatedAt ?? null,
-        storageState.history ?? [],
-      );
+      await persist(values, () => [], storageState.profile.generatedAt ?? null);
       form.reset(values as unknown as TFieldValues);
       toast.add({ title: "Manual locks cleared.", type: "success" });
     } catch (error) {
@@ -604,6 +720,8 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(form: UseFormR
     isGeneratingProfile,
     reviewSuggestions,
     reviewSummary,
+    fillMode,
+    setFillMode,
     approvedCount,
     highConfidenceCount,
     saveProfile,

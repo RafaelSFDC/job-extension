@@ -159,6 +159,76 @@ export function getStorageState(): Promise<AppStorageState> {
   });
 }
 
+let writeQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+  // Serialize writes inside this context, and keep the queue alive on failure.
+  const run = writeQueue.then(task, task);
+  writeQueue = run.catch(() => undefined);
+  return run;
+}
+
+/**
+ * Cross-context mutual exclusion. Web Locks are shared by every same-origin
+ * context (widget iframe, extension page), so a read-modify-write cannot
+ * interleave between them. Falls back to the in-context queue when unavailable.
+ */
+function withCrossContextLock<T>(task: () => Promise<T>): Promise<T> {
+  const locks = (globalThis.navigator as Navigator & { locks?: LockManager })
+    ?.locks;
+
+  if (locks?.request) {
+    return locks.request("job-extension-storage", task) as Promise<T>;
+  }
+
+  return task();
+}
+
+/**
+ * Reads the latest state, applies the mutator and writes it back under a lock.
+ * Use this instead of saveStorageState when the write derives from existing
+ * state (history, locks), so two open contexts cannot clobber each other.
+ */
+export function updateStorageState(
+  mutator: (current: AppStorageState) => AppStorageState,
+): Promise<AppStorageState> {
+  return enqueueWrite(() =>
+    withCrossContextLock(async () => {
+      const current = await getStorageState();
+      const next = mutator(current);
+      await saveStorageState(next);
+      return next;
+    }),
+  );
+}
+
+/** Notifies when another context writes the app state. */
+export function subscribeStorageState(
+  listener: (state: AppStorageState) => void,
+): () => void {
+  const onChanged = globalThis.chrome?.storage?.onChanged;
+  if (!onChanged) return () => {};
+
+  const handler = (
+    changes: Record<string, chrome.storage.StorageChange>,
+    areaName: string,
+  ) => {
+    if (areaName !== "local") return;
+
+    const change = changes[APP_STATE_KEY];
+    if (!change?.newValue) return;
+
+    try {
+      listener(migrateLegacyState({ [APP_STATE_KEY]: change.newValue }));
+    } catch {
+      // Ignore malformed external state.
+    }
+  };
+
+  onChanged.addListener(handler);
+  return () => onChanged.removeListener(handler);
+}
+
 export function saveStorageState(state: AppStorageState): Promise<void> {
   const normalizedState: AppStorageState = {
     version: 1,

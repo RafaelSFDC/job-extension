@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BrainIcon,
   MinimizeIcon,
@@ -63,7 +63,7 @@ import {
 } from "@/components/ui/select";
 import { useAutofillFlow } from "@/hooks/use-autofill-flow";
 import { computeCompleteness } from "@/lib/completeness";
-import { normalizeDomain } from "@/lib/messaging";
+import { normalizeDomain, sendRuntimeMessage } from "@/lib/messaging";
 import {
   EMPTY_PROFILE_FORM_VALUES,
   profileSchema,
@@ -278,8 +278,43 @@ function LiveProfileCompleteness({
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabValue>("fill");
-  const [fillMode, setFillMode] = useState<FillMode>("memory");
   const [embedded] = useState(isEmbeddedWidget);
+  const [pageUrl] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get("pageUrl"),
+  );
+  // Injected by the content script, but only trusted once the hosting tab
+  // confirms it. Null when the widget is opened standalone.
+  const [tabId, setTabId] = useState<number | null>(null);
+  const [tabIdReady, setTabIdReady] = useState(!embedded);
+
+  useEffect(() => {
+    if (!embedded) return;
+
+    let cancelled = false;
+    const raw = new URLSearchParams(window.location.search).get("tabId");
+    const parsed = raw ? Number(raw) : Number.NaN;
+    const declared = Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+
+    sendRuntimeMessage<{ tabId: number | null }>({ action: "GET_TAB_ID" })
+      .then((response) => {
+        if (cancelled) return;
+        const actual =
+          typeof response?.tabId === "number" ? response.tabId : null;
+        // A page could embed the widget with a forged tabId; the host tab is
+        // authoritative, so the URL value is only kept when they agree.
+        setTabId(declared !== null && declared === actual ? declared : actual);
+        setTabIdReady(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setTabId(null);
+        setTabIdReady(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [embedded]);
 
   const form = useForm<ProfileFormValues>({
     resolver: zodResolver(profileSchema) as Resolver<ProfileFormValues>,
@@ -287,7 +322,7 @@ export default function App() {
     mode: "onSubmit",
   });
 
-  const flow = useAutofillFlow(form);
+  const flow = useAutofillFlow(form, tabId, tabIdReady, pageUrl);
 
   // Narrow subscriptions: only what the shell actually renders.
   const apiKey = useWatch({ control: form.control, name: "apiKey" });
@@ -450,10 +485,12 @@ export default function App() {
                       </div>
 
                       <ToggleGroup
-                        value={[fillMode]}
+                        value={[flow.fillMode]}
                         onValueChange={(value) => {
                           const next = value[0];
-                          if (next) setFillMode(next as FillMode);
+                          if (next && FILL_MODES.some((item) => item.value === next)) {
+                            flow.setFillMode(next as FillMode);
+                          }
                         }}
                         variant="outline"
                         size="sm"
@@ -468,13 +505,13 @@ export default function App() {
                       </ToggleGroup>
 
                       <p className="text-sm text-muted-foreground">
-                        {FILL_MODES.find((item) => item.value === fillMode)?.hint}
+                        {FILL_MODES.find((item) => item.value === flow.fillMode)?.hint}
                       </p>
 
                       <div className="flex flex-wrap gap-2">
                         <Button
                           type="button"
-                          onClick={() => void flow.analyzeCurrentForm(fillMode)}
+                          onClick={() => void flow.analyzeCurrentForm(flow.fillMode)}
                           disabled={
                             flow.isAnalyzing || flow.isApplying || !flow.isHydrated
                           }

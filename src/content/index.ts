@@ -536,22 +536,59 @@ async function initWidget() {
   widgetReady = true;
 }
 
+let tabIdPromise: Promise<number | null> | null = null;
+
+/** The tab hosting this content script, for per-tab review sessions. */
+function resolveTabId(): Promise<number | null> {
+  if (!tabIdPromise) {
+    tabIdPromise = new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          { action: "GET_TAB_ID" },
+          (response?: { tabId?: number | null }) => {
+            void chrome.runtime.lastError;
+            resolve(typeof response?.tabId === "number" ? response.tabId : null);
+          },
+        );
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  return tabIdPromise;
+}
+
 function ensureFrame() {
   if (!widgetPanel || frameRequested) return;
 
   frameRequested = true;
-  widgetFrame = document.createElement("iframe");
-  widgetFrame.className = "frame";
-  widgetFrame.src = WIDGET_IFRAME_URL;
-  widgetFrame.title = "AI Job Autofill";
-  // If the frame ever fails to load, allow a later retry instead of staying
-  // stuck with a blank panel forever.
-  widgetFrame.addEventListener("error", () => {
-    frameRequested = false;
-    widgetFrame?.remove();
-    widgetFrame = null;
+
+  void resolveTabId().then((tabId) => {
+    const panel = widgetPanel;
+    if (!panel) {
+      frameRequested = false;
+      return;
+    }
+
+    const params = new URLSearchParams({ pageUrl: window.location.href });
+    if (tabId !== null) params.set("tabId", String(tabId));
+
+    const frame = document.createElement("iframe");
+    frame.className = "frame";
+    frame.src = `${WIDGET_IFRAME_URL}&${params.toString()}`;
+    frame.title = "AI Job Autofill";
+    // If the frame ever fails to load, allow a later retry instead of staying
+    // stuck with a blank panel forever.
+    frame.addEventListener("error", () => {
+      frameRequested = false;
+      frame.remove();
+      if (widgetFrame === frame) widgetFrame = null;
+    });
+
+    widgetFrame = frame;
+    panel.appendChild(frame);
   });
-  widgetPanel.appendChild(widgetFrame);
 }
 
 function bindWidgetEvents() {

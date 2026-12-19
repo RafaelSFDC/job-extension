@@ -21,6 +21,7 @@ import {
   normalizeDomain,
   type ScanFieldsResponse,
 } from "../lib/messaging";
+import { attachReviewSessionCleanup } from "../lib/review-session";
 
 type FillFormRequest = {
   action?: string;
@@ -143,6 +144,10 @@ function registerFrame(tabId: number | undefined, frameId: number | undefined) {
 chrome.tabs.onRemoved.addListener((tabId) => {
   frameRegistry.delete(tabId);
 });
+
+// The background outlives any widget, so it owns per-tab session cleanup
+// (the tab id can be reused after the last widget of a tab is gone).
+attachReviewSessionCleanup();
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") frameRegistry.delete(tabId);
@@ -312,6 +317,11 @@ chrome.runtime.onMessage.addListener(
 
     if (request.action === "FRAME_READY") {
       registerFrame(sender.tab?.id, sender.frameId);
+      return false;
+    }
+
+    if (request.action === "GET_TAB_ID") {
+      sendResponse({ tabId: sender.tab?.id ?? null });
       return false;
     }
 
