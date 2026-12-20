@@ -226,9 +226,11 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
         current: StructuredProfileKey[],
       ) => StructuredProfileKey[],
       generatedAt: string | null,
-      historyUpdater: (history: SiteHistoryEntry[]) => SiteHistoryEntry[] = (
-        history,
-      ) => history,
+      options: {
+        historyUpdater?: (history: SiteHistoryEntry[]) => SiteHistoryEntry[];
+        writeSettings?: boolean;
+        writeProfile?: boolean;
+      } = {},
     ) => {
       if (!storageState) {
         throw new Error(
@@ -236,20 +238,32 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
         );
       }
 
+      const {
+        historyUpdater = (history: SiteHistoryEntry[]) => history,
+        writeSettings = true,
+        writeProfile = true,
+      } = options;
+
       // Read-modify-write under a cross-context lock: another widget instance
-      // cannot overwrite the history or locks we are merging here.
+      // cannot overwrite the history or locks we are merging here. Only what
+      // this action really edits is replaced: a stale draft in one instance
+      // must not clobber settings or profile saved by another.
       const nextState = await updateStorageState((current) => ({
         version: 1,
-        settings: {
-          apiKey: values.apiKey || "",
-          model: values.model || DEFAULT_MODEL,
-          customPrompt: values.customPrompt || "",
-        },
-        profile: buildCandidateProfile(
-          values,
-          lockedFieldsUpdater(current.profile.lockedFields),
-          generatedAt,
-        ),
+        settings: writeSettings
+          ? {
+              apiKey: values.apiKey || "",
+              model: values.model || DEFAULT_MODEL,
+              customPrompt: values.customPrompt || "",
+            }
+          : current.settings,
+        profile: writeProfile
+          ? buildCandidateProfile(
+              values,
+              lockedFieldsUpdater(current.profile.lockedFields),
+              generatedAt,
+            )
+          : current.profile,
         history: historyUpdater(current.history ?? []).slice(0, 12),
       }));
 
@@ -576,8 +590,15 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
           // Applying does not touch manual locks.
           (current) => current,
           storageState?.profile.generatedAt ?? null,
-          (history) =>
-            [entry, ...history.filter((item) => item.key !== entry.key)],
+          {
+            // A fill only appends history: it never saves settings or profile.
+            writeSettings: false,
+            writeProfile: false,
+            historyUpdater: (history) => [
+              entry,
+              ...history.filter((item) => item.key !== entry.key),
+            ],
+          },
         );
 
         toast.add({
@@ -658,6 +679,8 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
         // Generation preserves whatever locks exist at write time.
         (current) => current,
         response.generatedAt ?? new Date().toISOString(),
+        // Generating a profile never saves the settings draft.
+        { writeSettings: false },
       );
       toast.add({ title: "Profile generated from CV and links.", type: "success" });
     } catch (error) {
@@ -696,25 +719,25 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
   );
 
   const unlockOverrides = useCallback(async () => {
-    if (!storageState) return;
-
     try {
-      const current = form.getValues() as unknown as ProfileFormValues;
-      const values: ProfileFormValues = {
+      // Only the lock state is written: a settings/profile draft from this
+      // instance must not overwrite what another instance saved.
+      const nextState = await updateStorageState((current) => ({
         ...current,
-        // Clearing locks while the switch stays on would silently re-lock
-        // every dirty field on the next save.
-        preferManualOverrides: false,
-        structuredProfile: {
-          ...current.structuredProfile,
-          linkedin: current.structuredProfile.linkedin || current.rawSources.linkedin,
-          github: current.structuredProfile.github || current.rawSources.github,
-          portfolio: current.structuredProfile.portfolio || current.rawSources.portfolio,
+        profile: {
+          ...current.profile,
+          // Clearing locks while the switch stays on would silently re-lock
+          // every dirty field on the next save.
+          preferManualOverrides: false,
+          lockedFields: [],
         },
-      };
-
-      await persist(values, () => [], storageState.profile.generatedAt ?? null);
-      form.reset(values as unknown as TFieldValues);
+      }));
+      setStorageState(nextState);
+      (form as unknown as UseFormReturn<ProfileFormValues>).setValue(
+        "preferManualOverrides",
+        false,
+        { shouldDirty: false },
+      );
       toast.add({ title: "Manual locks cleared.", type: "success" });
     } catch (error) {
       toast.add({
@@ -722,7 +745,7 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
         type: "error",
       });
     }
-  }, [form, persist, storageState]);
+  }, [form]);
 
   const approvedCount = useMemo(
     () => reviewSuggestions.filter((suggestion) => suggestion.accepted).length,
