@@ -1207,7 +1207,7 @@ function labelledByIds(ids: string, doc: Document = document) {
  * Sets the value of a field, attempting to bypass React/Vue/Angular state traps
  * by using the native prototype setters and firing appropriate events.
  */
-function setFieldValue(fieldId: string, value: string) {
+export function setFieldValue(fieldId: string, value: string) {
   const el = resolveFieldElement(fieldId);
   if (!el) return false;
 

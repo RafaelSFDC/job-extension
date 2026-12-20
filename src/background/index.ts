@@ -440,7 +440,7 @@ async function handleFillForm(payload?: FillFormPayload): Promise<FillFormRespon
  * `memory` never calls the model. The other two narrow the field set first:
  * `ai-empty` leaves anything already typed untouched, `ai-full` keeps it all.
  */
-function selectTargetFields(fields: FieldDescriptor[], mode: FillMode) {
+export function selectTargetFields(fields: FieldDescriptor[], mode: FillMode) {
   // Credentials are never targets, whatever the scanner sent.
   const fillable = fields.filter((field) => field.type !== "password");
 
@@ -624,7 +624,7 @@ async function requestCategoryItems(
   return parseItemsFromText(response.text ?? "");
 }
 
-function parseItemsFromText(rawText: string): Array<Record<string, unknown>> {
+export function parseItemsFromText(rawText: string): Array<Record<string, unknown>> {
   const candidates = [rawText.trim(), rawText.match(/\[[\s\S]*\]|\{[\s\S]*\}/)?.[0] ?? ""];
   const normalizedValue = (value: unknown): string =>
     typeof value === "string" ? value : String(value ?? "");
@@ -920,7 +920,7 @@ function categorizeField(field: FieldDescriptor): SuggestionCategory {
   return "short";
 }
 
-function buildCategoryPrompt(
+export function buildCategoryPrompt(
   category: SuggestionCategory,
   fields: FieldDescriptor[],
   input: {
