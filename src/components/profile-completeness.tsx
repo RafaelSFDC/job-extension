@@ -26,7 +26,9 @@ export function ProfileCompleteness({ sections }: ProfileCompletenessProps) {
         </ProgressValue>
       </Progress>
 
-      <ul className="grid grid-cols-2 gap-1.5 @lg:grid-cols-3">
+      {/* @xs is the first container breakpoint the ~420px widget reaches:
+          @lg never activated there and the third column never showed. */}
+      <ul className="grid grid-cols-2 gap-1.5 @xs:grid-cols-3">
         {sections.map((section) => (
           <li
             key={section.id}

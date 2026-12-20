@@ -511,8 +511,9 @@ async function initWidget() {
 
     .panel {
       position: fixed;
-      width: ${WIDGET_PANEL_WIDTH}px;
-      height: ${WIDGET_PANEL_HEIGHT}px;
+      /* Shrink to the viewport instead of overflowing short or narrow windows. */
+      width: min(${WIDGET_PANEL_WIDTH}px, calc(100vw - ${WIDGET_MARGIN * 2}px));
+      height: min(${WIDGET_PANEL_HEIGHT}px, calc(100vh - ${WIDGET_MARGIN * 2}px));
       border-radius: 24px;
       overflow: hidden;
       background: rgba(255, 255, 255, 0.96);
@@ -540,13 +541,6 @@ async function initWidget() {
       height: 100%;
       border: none;
       background: transparent;
-    }
-
-    @media (max-width: 640px) {
-      .panel {
-        width: min(calc(100vw - ${WIDGET_MARGIN * 2}px), ${WIDGET_PANEL_WIDTH}px);
-        height: min(calc(100vh - ${WIDGET_MARGIN * 2}px), ${WIDGET_PANEL_HEIGHT}px);
-      }
     }
   `;
 

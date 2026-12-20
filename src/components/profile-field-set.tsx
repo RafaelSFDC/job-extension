@@ -66,10 +66,15 @@ export function ProfileFieldSet({ groups, form }: ProfileFieldSetProps) {
   return (
     <div className="flex flex-col gap-5">
       {groups.map((group) => (
-        <FieldGroup
-          key={group.id}
-          className={group.columns === 2 ? "@md:grid @md:grid-cols-2" : undefined}
-        >
+        // The grid query must resolve against the available width, and an
+        // element is never its own container: FieldGroup declares
+        // @container/field-group for its children, so the grid lives in a
+        // wrapper container. @xs (320px) is the first breakpoint the widget
+        // can reach; @md (448px) never activated there.
+        <div key={group.id} className="@container">
+          <FieldGroup
+            className={group.columns === 2 ? "@xs:grid @xs:grid-cols-2" : undefined}
+          >
           {group.fields.map((field) => {
             const path = `${field.group}.${field.name}` as FieldPath<ProfileFormValues>;
             const inputId = `profile-${field.group}-${field.name}`;
@@ -119,7 +124,8 @@ export function ProfileFieldSet({ groups, form }: ProfileFieldSetProps) {
               </Field>
             );
           })}
-        </FieldGroup>
+          </FieldGroup>
+        </div>
       ))}
     </div>
   );
