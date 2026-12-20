@@ -292,6 +292,22 @@ export default function App() {
   const [tabId, setTabId] = useState<number | null>(null);
   const [tabIdReady, setTabIdReady] = useState(!embedded);
 
+  // Escape inside the widget iframe never reaches the host document, so the
+  // app itself has to ask the host to minimize. Open popups (select, menu)
+  // keep their own Escape handling.
+  useEffect(() => {
+    if (!embedded) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (document.querySelector('[role="listbox"], [role="menu"]')) return;
+      minimizeWidget();
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [embedded]);
+
   useEffect(() => {
     if (!embedded) return;
 

@@ -563,7 +563,10 @@ async function initWidget() {
   widgetPanel = document.createElement("div");
   widgetPanel.className = "panel";
   widgetPanel.setAttribute("role", "dialog");
+  widgetPanel.setAttribute("aria-modal", "true");
   widgetPanel.setAttribute("aria-label", "AI Job Autofill");
+  // Focus lands here until the frame exists.
+  widgetPanel.tabIndex = -1;
 
   viewport.appendChild(bubbleButton);
   viewport.appendChild(widgetPanel);
@@ -632,6 +635,8 @@ function ensureFrame() {
 
     widgetFrame = frame;
     panel.appendChild(frame);
+    // The user opened the panel while the frame was being created.
+    if (widgetState?.isOpen) frame.focus();
   });
 }
 
@@ -783,6 +788,7 @@ function applyWidgetPosition() {
 function setWidgetOpen(nextOpen: boolean, persist = true) {
   if (!widgetState || !widgetPanel) return;
 
+  const wasOpen = widgetState.isOpen;
   widgetState = { ...widgetState, isOpen: nextOpen };
   widgetPanel.classList.toggle("open", nextOpen);
   bubbleButton?.setAttribute("aria-expanded", String(nextOpen));
@@ -791,6 +797,11 @@ function setWidgetOpen(nextOpen: boolean, persist = true) {
     // Opening the widget is the user's opt-in for learning what they typed.
     widgetEngagedByUser = true;
     ensureFrame();
+    // Move focus into the panel; the frame may not exist yet.
+    (widgetFrame ?? widgetPanel).focus();
+  } else if (wasOpen) {
+    // Return focus to the trigger so keyboard users are not dropped.
+    bubbleButton?.focus();
   }
 
   if (persist) {

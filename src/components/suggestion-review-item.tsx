@@ -78,6 +78,16 @@ export const SuggestionReviewItem = memo(function SuggestionReviewItem({
     onChange: (
       event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
     ) => onUpdate(suggestion.fieldId, { editedValue: event.target.value }),
+    onKeyDown: (
+      event: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
+    ) => {
+      // The review lives inside the profile form: Enter in a single-line input
+      // would submit and save the profile mid-review. The textarea keeps its
+      // newline behavior.
+      if (event.key === "Enter" && event.currentTarget.tagName === "INPUT") {
+        event.preventDefault();
+      }
+    },
     onFocus: () => onFocusField(suggestion.fieldId),
   };
 
