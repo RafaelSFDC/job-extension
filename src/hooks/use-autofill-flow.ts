@@ -144,10 +144,11 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
 
       // Do not overwrite a run that already started in this context, and drop
       // a session recorded for a different tab or a different page (the tab id
-      // survives navigation, the page does not).
+      // survives navigation, the page does not). Without a known tab id a
+      // session can never be attributed safely, so nothing is restored.
       const sameTab =
-        contextTabId === null ||
-        session?.summary == null ||
+        contextTabId !== null &&
+        session?.summary != null &&
         session.summary.tabId === contextTabId;
       const samePage =
         contextPageUrl === null ||
@@ -172,6 +173,15 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
     const unsubscribe = subscribeReviewSession(contextTabId, (session) => {
       // Never replace an analysis/apply that is in flight here.
       if (analysisActiveRef.current) return;
+      // Updates from another tab (or without a tab to attribute them to)
+      // must not bleed into this widget.
+      if (
+        contextTabId === null ||
+        session.summary == null ||
+        session.summary.tabId !== contextTabId
+      ) {
+        return;
+      }
 
       setReviewSuggestions(session.suggestions);
       setReviewSummary(session.summary);
@@ -188,6 +198,9 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
   // prevents two instances from echoing each other forever.
   useEffect(() => {
     if (!isHydrated || !sessionReady) return;
+    // Without a reliable tab id the shared fallback key cannot be attributed:
+    // another tab's widget could read or overwrite it.
+    if (contextTabId === null) return;
     // An empty review is never worth persisting: this also keeps a failed
     // analysis from wiping the previous stored session.
     if (!reviewSuggestions.length && !reviewSummary) return;
@@ -492,13 +505,20 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
         // same page. Otherwise values could land on an unrelated site.
         const summary = reviewSummary;
         const tab = await getTab(summary.tabId);
-        // tab.url is only readable while the tab has an activeTab grant; when
-        // it is unavailable we still target the analyzed tab id.
-        const pageChanged =
-          !tab ||
-          (tab.url && pageIdentity(tab.url) !== pageIdentity(summary.siteUrl));
 
-        if (pageChanged) {
+        // Without tab.url the page cannot be confirmed: refuse instead of
+        // trusting the tab id alone.
+        if (!tab?.url) {
+          toast.add({
+            title: "This page cannot be confirmed for filling.",
+            description:
+              "Open the widget from the toolbar on the analyzed tab and run the analysis again.",
+            type: "error",
+          });
+          return;
+        }
+
+        if (pageIdentity(tab.url) !== pageIdentity(summary.siteUrl)) {
           toast.add({
             title: "The page changed since the analysis.",
             description: "Run the analysis again on the current tab.",
