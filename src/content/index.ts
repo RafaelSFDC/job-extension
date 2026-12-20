@@ -1203,6 +1203,13 @@ function setFieldValue(fieldId: string, value: string) {
   // Defense in depth: credentials are excluded at scan time, but never fill one.
   if (isCredentialField(el)) return false;
 
+  // The element may have been disabled (directly or via a fieldset) or made
+  // read-only since the scan.
+  const control = el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+  if (el.matches(":disabled") || ("readOnly" in control && control.readOnly)) {
+    return false;
+  }
+
   // Tag/type checks, not `instanceof`: iframe elements belong to another realm.
   if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "radio") {
     return applyRadioValue(el as HTMLInputElement, value);
@@ -1222,7 +1229,8 @@ function setFieldValue(fieldId: string, value: string) {
 
     checkbox.dispatchEvent(new Event("input", { bubbles: true }));
     checkbox.dispatchEvent(new Event("change", { bubbles: true }));
-    return true;
+    // The page can flip the box back while handling the events.
+    return checkbox.checked === shouldBeChecked;
   }
 
   if (el.tagName === "SELECT") {
@@ -1264,7 +1272,14 @@ function setFieldValue(fieldId: string, value: string) {
   el.dispatchEvent(new Event("input", { bubbles: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
 
-  return true;
+  // The page's own listeners can revert or reject the value: only report
+  // success when something close to the requested value is really there.
+  return normalizeAppliedValue(el.value ?? "") === normalizeAppliedValue(value);
+}
+
+/** Compares applied values while tolerating masks/formatting added by the page. */
+function normalizeAppliedValue(value: string) {
+  return value.replace(/[^a-z0-9]/gi, "").toLowerCase();
 }
 
 function applyRadioValue(anyRadioInGroup: HTMLInputElement, value: string) {
@@ -1316,7 +1331,7 @@ function applyRadioValue(anyRadioInGroup: HTMLInputElement, value: string) {
   target.dispatchEvent(new Event("input", { bubbles: true }));
   target.dispatchEvent(new Event("change", { bubbles: true }));
 
-  return true;
+  return target.checked;
 }
 
 function resolveFieldElement(fieldId: string): FormElement | null {
