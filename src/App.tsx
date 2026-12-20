@@ -565,6 +565,35 @@ export default function App() {
                           Fill approved ({flow.approvedCount})
                         </Button>
                       </div>
+
+                      {flow.pendingAiConfirmation && (
+                        <Alert>
+                          <AlertTitle>Send this form to Gemini?</AlertTitle>
+                          <AlertDescription>
+                            Analysis sends the field labels and the values already typed on
+                            the page to the Gemini API. Sensitive values (government ids,
+                            birth date, address, health, EEO data) are withheld
+                            automatically.
+                          </AlertDescription>
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() => void flow.confirmAiSend()}
+                            >
+                              Send to Gemini
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={flow.cancelAiSend}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        </Alert>
+                      )}
                     </CardContent>
 
                     {flow.reviewSummary && (

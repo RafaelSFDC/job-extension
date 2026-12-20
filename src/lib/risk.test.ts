@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { inferRiskLevel } from "./risk";
+import { inferRiskLevel, shouldWithholdFieldValue } from "./risk";
 
 describe("inferRiskLevel", () => {
   it("marks application-specific and sensitive answers as high", () => {
@@ -28,5 +28,34 @@ describe("inferRiskLevel", () => {
     expect(inferRiskLevel("Additional info", "Visa sponsorship required?", "text")).toBe(
       "high",
     );
+  });
+});
+
+describe("shouldWithholdFieldValue", () => {
+  it("withholds every high-risk value", () => {
+    expect(shouldWithholdFieldValue("Expected salary", "", "high")).toBe(true);
+    expect(shouldWithholdFieldValue("Social Security Number", "", "high")).toBe(true);
+  });
+
+  it("withholds sensitive labels the risk score leaves at low", () => {
+    expect(inferRiskLevel("Address", "", "text")).toBe("low");
+    expect(shouldWithholdFieldValue("Address", "", "low")).toBe(true);
+    expect(shouldWithholdFieldValue("Religion", "", "low")).toBe(true);
+    expect(shouldWithholdFieldValue("Sexual orientation", "", "low")).toBe(true);
+    expect(shouldWithholdFieldValue("Age", "", "low")).toBe(true);
+    expect(shouldWithholdFieldValue("Nationality", "", "low")).toBe(true);
+    expect(shouldWithholdFieldValue("Marriage status", "", "low")).toBe(true);
+    expect(shouldWithholdFieldValue("Avatar", "", "low")).toBe(true);
+  });
+
+  it("does not withhold ordinary look-alikes", () => {
+    expect(shouldWithholdFieldValue("Credit union", "", "low")).toBe(false);
+    expect(shouldWithholdFieldValue("Years of experience", "", "medium")).toBe(false);
+  });
+
+  it("keeps ordinary contact values", () => {
+    expect(shouldWithholdFieldValue("Email address", "", "low")).toBe(false);
+    expect(shouldWithholdFieldValue("Full name", "", "low")).toBe(false);
+    expect(shouldWithholdFieldValue("LinkedIn", "", "low")).toBe(false);
   });
 });

@@ -84,6 +84,10 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
   const [reviewSummary, setReviewSummary] = useState<ReviewSummary | null>(null);
   const [fillMode, setFillMode] = useState<FillMode>("memory");
   const [sessionReady, setSessionReady] = useState(false);
+  // AI modes send page data to Gemini: the user confirms once per run.
+  const [pendingAiConfirmation, setPendingAiConfirmation] = useState<FillMode | null>(
+    null,
+  );
   // A run started in this context always wins over a restored session.
   const analysisStartedRef = useRef(false);
   const analysisActiveRef = useRef(false);
@@ -292,7 +296,7 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
     [form, persist, storageState],
   );
 
-  const analyzeCurrentForm = useCallback(
+  const runAnalysis = useCallback(
     async (mode: FillMode) => {
       const currentValues = form.getValues() as unknown as ProfileFormValues;
       const hasApiKey = Boolean(currentValues.apiKey?.trim());
@@ -425,6 +429,27 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
     },
     [contextTabId, form, storageState],
   );
+
+  const analyzeCurrentForm = useCallback(
+    (mode: FillMode) => {
+      // AI modes ship field labels and typed values to Gemini: require an
+      // explicit confirmation before anything leaves the machine.
+      if (mode !== "memory") {
+        setPendingAiConfirmation(mode);
+        return Promise.resolve();
+      }
+      return runAnalysis(mode);
+    },
+    [runAnalysis],
+  );
+
+  const confirmAiSend = useCallback(() => {
+    const mode = pendingAiConfirmation;
+    setPendingAiConfirmation(null);
+    return mode ? runAnalysis(mode) : Promise.resolve();
+  }, [pendingAiConfirmation, runAnalysis]);
+
+  const cancelAiSend = useCallback(() => setPendingAiConfirmation(null), []);
 
   const applySuggestions = useCallback(
     async (mode: "approved" | "high-confidence") => {
@@ -724,8 +749,11 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
     setFillMode,
     approvedCount,
     highConfidenceCount,
+    pendingAiConfirmation,
     saveProfile,
     analyzeCurrentForm,
+    confirmAiSend,
+    cancelAiSend,
     applySuggestions,
     generateProfile,
     updateSuggestion,
