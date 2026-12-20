@@ -3,6 +3,7 @@ import {
   readCurrentValue,
   readRadioGroupValue,
 } from "../lib/field-capture";
+import { shouldLearnFromPage } from "../lib/learning";
 import { inferRiskLevel } from "../lib/risk";
 
 const DEV_PORT = 5173;
@@ -68,6 +69,12 @@ const WIDGET_IFRAME_URL =
 
 let widgetState: WidgetState | null = null;
 let widgetReady = false;
+// Learning reads what the user typed, so it waits for an explicit sign that
+// this page is an application: a recognized ATS, the widget opened by the
+// user, or a resume upload. Deliberately per document lifetime: opening the
+// widget once means this tab is being used for an application, and SPA route
+// changes cannot be detected reliably.
+let widgetEngagedByUser = false;
 let widgetInitPromise: Promise<void> | null = null;
 let widgetHost: HTMLDivElement | null = null;
 let frameRequested = false;
@@ -215,6 +222,37 @@ function isApplicationRelevantField(descriptor: FieldDescriptor) {
   return APPLICATION_FIELD_PATTERN.test(text);
 }
 
+/**
+ * A resume upload is a strong signal that this page is an application. Plain
+ * file inputs (avatar, attachments) are not: require a visible, form-scoped
+ * input whose label, name or accept list hints at a resume.
+ */
+function hasResumeUploadField() {
+  const inputs = document.querySelectorAll<HTMLInputElement>("form input[type='file']");
+
+  for (const input of inputs) {
+    if (input.getClientRects().length === 0) continue;
+
+    const labels = input.labels ? Array.from(input.labels) : [];
+    const hint = [
+      input.name,
+      input.id,
+      input.getAttribute("aria-label") ?? "",
+      input.getAttribute("placeholder") ?? "",
+      ...labels.map((label) => label.textContent ?? ""),
+    ]
+      .join(" ")
+      .toLowerCase();
+    const accept = (input.accept || "").toLowerCase();
+
+    if (/resume|curriculum|\bcv\b/.test(hint) || /\.pdf|\.doc|wordprocessingml/.test(accept)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function collectLearnableAnswers(descriptors: FieldDescriptor[]): LearnableAnswer[] {
   const seenRadioGroups = new Set<string>();
   const answers: LearnableAnswer[] = [];
@@ -256,10 +294,16 @@ function reportLearnedAnswers() {
   const answers = collectLearnableAnswers(descriptors);
   if (!answers.length) return;
 
-  // Only learn on pages that look like a job application.
-  const looksLikeApplication =
-    descriptors.filter(isApplicationRelevantField).length >= 2;
-  if (ats === "generic" && !looksLikeApplication) return;
+  // A generic page can share fields with a profile, checkout or newsletter
+  // form. Outside a known ATS, learn only when the page looks like an
+  // application and the candidate engaged with the widget here (or uploaded a
+  // resume).
+  if (!shouldLearnFromPage({
+    ats,
+    applicationRelevantFields: descriptors.filter(isApplicationRelevantField).length,
+    widgetEngaged: widgetEngagedByUser,
+    hasResumeUpload: hasResumeUploadField(),
+  })) return;
 
   try {
     chrome.runtime.sendMessage(
@@ -744,6 +788,8 @@ function setWidgetOpen(nextOpen: boolean, persist = true) {
   bubbleButton?.setAttribute("aria-expanded", String(nextOpen));
 
   if (nextOpen) {
+    // Opening the widget is the user's opt-in for learning what they typed.
+    widgetEngagedByUser = true;
     ensureFrame();
   }
 
