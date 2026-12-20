@@ -554,6 +554,7 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
               reviewSummary.siteUrl,
               reviewSummary.ats,
               learned,
+              "site",
             );
             if (!memoryResponse?.success) {
               toast.add({

@@ -125,7 +125,9 @@ export function rememberAnswers(
     value: string;
     riskLevel: "low" | "medium" | "high";
   }>,
-  scope: "global" | "site" = "global",
+  // Site scope by default: promoting an answer to every site is an explicit
+  // user choice, never a side effect of applying a form.
+  scope: "global" | "site" = "site",
 ) {
   return sendRuntimeMessage<RememberAnswersResponse>({
     action: "REMEMBER_ANSWERS",

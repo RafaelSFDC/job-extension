@@ -207,8 +207,9 @@ export async function getSiteAnswer(
  * Writes an answer to the site layer, and to the global layer only when the
  * caller explicitly asks for it. The global copy is what stops a candidate
  * from starting from zero on every new company, but it is also what could leak
- * one site's values into another, so it is opt-in and never overwritten once
- * it holds a different value.
+ * one site's values into another, so it is opt-in. An explicit global write
+ * replaces the previous value: that is how a corrected answer updates the
+ * global layer instead of being stuck behind the first stored one forever.
  */
 export async function rememberAnswer(
   input: UpsertAnswerInput,
@@ -240,10 +241,6 @@ export async function rememberAnswer(
         const existingGlobal = globalRequest.result as AnswerRecord | undefined;
 
         if (input.scope === "global") {
-          const keepExisting = Boolean(
-            existingGlobal?.value && existingGlobal.value !== trimmedValue,
-          );
-
           store.put({
             ...(existingGlobal ?? {
               key: globalKey,
@@ -251,11 +248,11 @@ export async function rememberAnswer(
               usedOn: [],
             }),
             fieldKey,
-            label: existingGlobal?.label ?? input.label,
-            value: keepExisting ? existingGlobal!.value : trimmedValue,
-            riskLevel: existingGlobal?.riskLevel ?? input.riskLevel,
-            source: existingGlobal?.source ?? input.source,
-            updatedAt: keepExisting ? existingGlobal!.updatedAt : now,
+            label: input.label,
+            value: trimmedValue,
+            riskLevel: input.riskLevel,
+            source: input.source,
+            updatedAt: now,
             lastUsedAt: now,
             usedOn: dedupeUsedOn(existingGlobal?.usedOn, siteScope),
           } as AnswerRecord);
@@ -291,6 +288,53 @@ export async function rememberAnswer(
 
 function dedupeUsedOn(existing: string[] | undefined, siteKey: string) {
   return Array.from(new Set([...(existing ?? []), siteKey])).slice(-20);
+}
+
+/**
+ * Copies a stored answer into the global layer. Explicit user action from the
+ * data view: it replaces whatever the global layer held, which is what lets a
+ * corrected answer fix a wrong global value.
+ */
+export async function promoteToGlobal(record: AnswerRecord): Promise<boolean> {
+  if (!isPersistedRiskLevel(record.riskLevel)) return false;
+  if (isSensitiveLabel(`${record.label} ${record.fieldKey}`)) return false;
+
+  const value = record.value.trim();
+  if (!record.fieldKey || !value) return false;
+
+  try {
+    const db = await openDatabase();
+
+    return await new Promise<boolean>((resolve, reject) => {
+      const transaction = db.transaction(ANSWERS_STORE, "readwrite");
+      const store = transaction.objectStore(ANSWERS_STORE);
+      const key = globalRecordKey(record.fieldKey);
+      const request = store.get(key);
+      const now = Date.now();
+
+      request.onsuccess = () => {
+        const existing = request.result as AnswerRecord | undefined;
+        store.put({
+          ...(existing ?? { key, scope: "global", usedOn: [] }),
+          fieldKey: record.fieldKey,
+          label: record.label,
+          value: value.slice(0, MAX_VALUE_LENGTH),
+          riskLevel: record.riskLevel,
+          source: record.source,
+          updatedAt: now,
+          lastUsedAt: now,
+          usedOn: existing?.usedOn ?? [],
+        } as AnswerRecord);
+      };
+
+      transaction.oncomplete = () => resolve(true);
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () =>
+        reject(transaction.error ?? new Error("Storage transaction aborted"));
+    });
+  } catch {
+    return false;
+  }
 }
 
 export async function listAnswers(): Promise<AnswerRecord[]> {

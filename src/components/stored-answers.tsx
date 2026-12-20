@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Trash2Icon } from "lucide-react";
+import { GlobeIcon, Trash2Icon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,7 @@ import {
   deleteAnswer,
   forgetField,
   listAnswers,
+  promoteToGlobal,
   type AnswerRecord,
 } from "@/lib/answers-db";
 
@@ -100,6 +101,18 @@ export function StoredAnswers() {
     });
   };
 
+  const handlePromote = async (record: AnswerRecord) => {
+    // Replaces the global copy, so a corrected answer can fix a wrong one.
+    const ok = await promoteToGlobal(record);
+    await refresh();
+    toast.add({
+      title: ok
+        ? `"${record.label}" is now reused on every site.`
+        : `Could not promote "${record.label}".`,
+      type: ok ? "success" : "error",
+    });
+  };
+
   const handleClear = async () => {
     if (!confirmingClear) {
       setConfirmingClear(true);
@@ -165,6 +178,26 @@ export function StoredAnswers() {
                 <Badge variant={record.scope === "global" ? "default" : "outline"}>
                   {record.scope === "global" ? "All sites" : record.usedOn[0] ?? "Site"}
                 </Badge>
+                {record.scope === "site" && (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          onClick={() => void handlePromote(record)}
+                          aria-label={`Use stored answer for ${record.label} on all sites`}
+                        />
+                      }
+                    >
+                      <GlobeIcon />
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      Use on all sites (replaces the global answer)
+                    </TooltipContent>
+                  </Tooltip>
+                )}
                 <Tooltip>
                   <TooltipTrigger
                     render={
