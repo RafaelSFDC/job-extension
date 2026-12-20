@@ -70,4 +70,25 @@ describe("mergeFrameScans", () => {
     expect(merged.fields).toEqual([]);
     expect(merged.siteUrl).toBe("https://x.test");
   });
+
+  it("caps the merged field list and flags truncation", () => {
+    const many = (prefix: string) =>
+      Array.from({ length: 200 }, (_, index) => field(`${prefix}-${index}`));
+
+    const merged = mergeFrameScans([
+      { frameId: 0, response: { fields: many("a"), jobDescription: "", pageTitle: "", siteUrl: "https://x.test", ats: "generic" } },
+      { frameId: 1, response: { fields: many("b"), jobDescription: "", pageTitle: "", siteUrl: "", ats: "generic" } },
+    ]);
+
+    expect(merged.fields).toHaveLength(250);
+    expect(merged.truncated).toBe(true);
+  });
+
+  it("keeps a truncation flag reported by a frame", () => {
+    const merged = mergeFrameScans([
+      { frameId: 0, response: { fields: [], truncated: true, jobDescription: "", pageTitle: "", siteUrl: "https://x.test", ats: "generic" } },
+    ]);
+
+    expect(merged.truncated).toBe(true);
+  });
 });

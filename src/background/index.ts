@@ -1,6 +1,10 @@
 import { GoogleGenAI } from "@google/genai";
 import {
   DEFAULT_MODEL,
+  MAX_FIELD_LABEL_LENGTH,
+  MAX_FIELD_OPTIONS,
+  MAX_OPTION_TEXT_LENGTH,
+  MAX_SCAN_FIELDS,
   PROFILE_KEYS,
   type CandidateProfile,
   type FieldDescriptor,
@@ -379,6 +383,13 @@ async function handleFillForm(payload?: FillFormPayload): Promise<FillFormRespon
       return { success: false, error: "Malformed form payload." };
     }
 
+    if (fields.length > MAX_SCAN_FIELDS) {
+      return {
+        success: false,
+        error: `This page has more than ${MAX_SCAN_FIELDS} form fields. Autofill was skipped to protect your data and API budget.`,
+      };
+    }
+
     const site: SiteRef = { domain: normalizeDomain(siteUrl), ats };
     const targetFields = selectTargetFields(fields, mode);
 
@@ -603,24 +614,42 @@ async function buildAISuggestions(
   return suggestions;
 }
 
-async function requestCategoryItems(
+/**
+ * One Gemini call with a hard timeout that also aborts the request, so a
+ * timed-out call does not keep running and burning quota in the background.
+ */
+export async function generateContentWithTimeout(
   ai: GoogleGenAI,
   modelId: string,
   prompt: string,
-): Promise<Array<Record<string, unknown>>> {
-  const response = await withTimeout(
-    ai.models.generateContent({
+) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS);
+
+  try {
+    return await ai.models.generateContent({
       model: modelId,
       contents: prompt,
       config: {
         temperature: 0.2,
         responseMimeType: "application/json",
+        abortSignal: controller.signal,
       },
-    }),
-    AI_REQUEST_TIMEOUT_MS,
-    "Gemini request timed out.",
-  );
+    });
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("Gemini request timed out.");
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
 
+async function requestCategoryItems(
+  ai: GoogleGenAI,
+  modelId: string,
+  prompt: string,
+): Promise<Array<Record<string, unknown>>> {
+  const response = await generateContentWithTimeout(ai, modelId, prompt);
   return parseItemsFromText(response.text ?? "");
 }
 
@@ -920,6 +949,11 @@ function categorizeField(field: FieldDescriptor): SuggestionCategory {
   return "short";
 }
 
+/** Bounds one string in the prompt; the field count is capped separately. */
+function clip(value: string, max: number) {
+  return value.length > max ? value.slice(0, max) : value;
+}
+
 export function buildCategoryPrompt(
   category: SuggestionCategory,
   fields: FieldDescriptor[],
@@ -973,20 +1007,26 @@ export function buildCategoryPrompt(
     ${JSON.stringify(
       fields.map((field) => ({
         fieldId: field.id,
-        label: field.label,
-        placeholder: field.placeholder,
+        label: clip(field.label, MAX_FIELD_LABEL_LENGTH),
+        placeholder: clip(field.placeholder, MAX_FIELD_LABEL_LENGTH),
         type: field.type,
         componentKind: field.componentKind,
         required: field.required,
-        group: field.group,
-        options: field.options ?? [],
+        group: clip(field.group, 100),
+        // A select can carry thousands of options: keep the prompt bounded.
+        options: (field.options ?? [])
+          .slice(0, MAX_FIELD_OPTIONS)
+          .map((option) => ({
+            value: clip(option.value, MAX_OPTION_TEXT_LENGTH),
+            text: clip(option.text, MAX_OPTION_TEXT_LENGTH),
+          })),
         // Values already typed into sensitive fields (government ids, health,
         // EEO, address...) never leave the machine. Empty fields have nothing
         // to leak, so they keep the normal empty-string currentValue.
         ...(field.currentValue.trim() &&
         shouldWithholdFieldValue(field.label, field.context, field.riskLevel)
           ? { currentValueWithheld: true }
-          : { currentValue: field.currentValue }),
+          : { currentValue: clip(field.currentValue, 400) }),
       })),
     )}
     </page_fields>
@@ -1154,17 +1194,10 @@ async function handleGenerateProfile(
       ${settings.customPrompt ? `8. Additional user instructions:\n${settings.customPrompt}` : ""}
     `;
 
-    const response = await withTimeout(
-      ai.models.generateContent({
-        model: settings.model || DEFAULT_MODEL,
-        contents: prompt,
-        config: {
-          temperature: 0.2,
-          responseMimeType: "application/json",
-        },
-      }),
-      AI_REQUEST_TIMEOUT_MS,
-      "Gemini request timed out.",
+    const response = await generateContentWithTimeout(
+      ai,
+      settings.model || DEFAULT_MODEL,
+      prompt,
     );
     const text = (response.text ?? "").trim();
     const jsonMatch = text.match(/\{[\s\S]*\}/);

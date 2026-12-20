@@ -1,4 +1,5 @@
 import type { ScanFieldsResponse } from "./messaging";
+import { MAX_SCAN_FIELDS } from "./types";
 
 export type ParsedFrameFieldId = {
   frameId: number;
@@ -29,7 +30,7 @@ export type FrameScanResult = {
 export function mergeFrameScans(results: FrameScanResult[]): ScanFieldsResponse {
   const metadata = results.find((entry) => entry.frameId === 0)?.response;
 
-  const fields = results.flatMap(({ frameId, response }) =>
+  const mergedFields = results.flatMap(({ frameId, response }) =>
     (response?.fields ?? []).map((field) => ({
       ...field,
       id: `f${frameId}:${field.id}`,
@@ -37,7 +38,12 @@ export function mergeFrameScans(results: FrameScanResult[]): ScanFieldsResponse 
   );
 
   return {
-    fields,
+    // The background refuses oversized forms, so cap the merged result here
+    // instead of rejecting a legitimate multi-frame application wholesale.
+    fields: mergedFields.slice(0, MAX_SCAN_FIELDS),
+    truncated:
+      mergedFields.length > MAX_SCAN_FIELDS ||
+      results.some((entry) => entry.response?.truncated),
     jobDescription: metadata?.jobDescription ?? "",
     pageTitle: metadata?.pageTitle ?? "",
     siteUrl: metadata?.siteUrl ?? "",

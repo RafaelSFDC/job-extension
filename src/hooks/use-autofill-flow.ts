@@ -31,6 +31,7 @@ import {
 import type { ReviewSuggestion, ReviewSummary } from "@/lib/review-types";
 import {
   DEFAULT_MODEL,
+  MAX_SCAN_FIELDS,
   PROFILE_KEYS,
   type AppStorageState,
   type FillMode,
@@ -362,6 +363,14 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
         if (!scanResponse?.fields?.length) {
           toast.add({ title: "No form fields detected on this page.", type: "error" });
           return;
+        }
+
+        if (scanResponse.truncated) {
+          toast.add({
+            title: "This form is very large.",
+            description: `Only the first ${MAX_SCAN_FIELDS} fields were analyzed.`,
+            type: "info",
+          });
         }
 
         // If the top frame could not report its URL, the tab URL is the

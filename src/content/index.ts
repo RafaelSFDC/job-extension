@@ -5,7 +5,12 @@ import {
 } from "../lib/field-capture";
 import { shouldLearnFromPage } from "../lib/learning";
 import { inferRiskLevel } from "../lib/risk";
-
+import {
+  MAX_FIELD_LABEL_LENGTH,
+  MAX_FIELD_OPTIONS,
+  MAX_OPTION_TEXT_LENGTH,
+  MAX_SCAN_FIELDS,
+} from "../lib/types";
 const DEV_PORT = 5173;
 const WIDGET_STORAGE_KEY = "floatingWidgetState";
 const WIDGET_DATASET_KEY = "jobExtensionFieldId";
@@ -138,6 +143,7 @@ function handleRuntimeMessage(
     updateBadge(fields.length);
     sendResponse({
       fields,
+      truncated: scanTruncated,
       // Only the top frame's description is used by the caller.
       jobDescription: isTopFrame ? jobDescription : "",
       pageTitle: document.title,
@@ -992,8 +998,12 @@ function radioGroupElements(anyRadio: HTMLInputElement) {
 
 let fieldElementIndex = new Map<string, FormElement>();
 
+/** Set by scanFields so the scan response can tell the user about a cap. */
+let scanTruncated = false;
+
 function scanFields(): FieldDescriptor[] {
   fieldElementIndex = new Map();
+  scanTruncated = false;
 
   const radioGroups = new Map<
     string,
@@ -1006,6 +1016,11 @@ function scanFields(): FieldDescriptor[] {
   // answers the question and must not look blank. Visibility only decides
   // whether the group is offered at all, and what can be clicked.
   collectFormElements(document).forEach((el, index) => {
+    if (descriptors.length >= MAX_SCAN_FIELDS) {
+      scanTruncated = true;
+      return;
+    }
+
     if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "radio") {
       const radio = el as HTMLInputElement;
       const groupKey = radioGroupKey(radio, index);
@@ -1026,17 +1041,24 @@ function scanFields(): FieldDescriptor[] {
   });
 
   for (const groupKey of radioOrder) {
+    if (descriptors.length >= MAX_SCAN_FIELDS) {
+      scanTruncated = true;
+      break;
+    }
     const group = radioGroups.get(groupKey)!;
     if (!group.radios.some((radio) => isVisibleFormField(radio))) continue;
     descriptors.push(describeRadioGroup(group.first, group.radios));
   }
 
   const seenIds = new Set<string>();
-  return descriptors.filter((descriptor) => {
+  const unique = descriptors.filter((descriptor) => {
     if (seenIds.has(descriptor.id)) return false;
     seenIds.add(descriptor.id);
     return true;
   });
+
+  if (unique.length > MAX_SCAN_FIELDS) scanTruncated = true;
+  return unique.slice(0, MAX_SCAN_FIELDS);
 }
 
 function describeField(el: FormElement): FieldDescriptor {
@@ -1054,15 +1076,21 @@ function describeField(el: FormElement): FieldDescriptor {
     tagName: el.tagName,
     type: el.type,
     name: el.name,
-    placeholder: "placeholder" in el ? (el as HTMLInputElement).placeholder : "",
-    label,
+    placeholder: (
+      "placeholder" in el ? (el as HTMLInputElement).placeholder : ""
+    ).slice(0, MAX_FIELD_LABEL_LENGTH),
+    label: label.slice(0, MAX_FIELD_LABEL_LENGTH),
     required: el.required || el.getAttribute("aria-required") === "true",
     options:
       el.tagName === "SELECT"
         ? Array.from((el as HTMLSelectElement).options)
+            .slice(0, MAX_FIELD_OPTIONS)
             .map((option) => ({
-              value: option.value,
-              text: option.textContent?.trim() || "",
+              value: option.value.slice(0, MAX_OPTION_TEXT_LENGTH),
+              text: (option.textContent?.trim() || "").slice(
+                0,
+                MAX_OPTION_TEXT_LENGTH,
+              ),
             }))
             .filter((option) => option.value || option.text)
         : undefined,
@@ -1078,16 +1106,17 @@ function describeRadioGroup(
   firstRadio: HTMLInputElement,
   radios: HTMLInputElement[],
 ): FieldDescriptor {
-  const options = radios.map((radio) => ({
-    value: radio.value,
-    text: getControlLabel(radio) || radio.value,
+  const options = radios.slice(0, MAX_FIELD_OPTIONS).map((radio) => ({
+    value: radio.value.slice(0, MAX_OPTION_TEXT_LENGTH),
+    text: (getControlLabel(radio) || radio.value).slice(0, MAX_OPTION_TEXT_LENGTH),
   }));
 
-  const label =
+  const label = (
     firstRadio.closest("fieldset")?.querySelector("legend")?.textContent?.trim() ||
     firstRadio.getAttribute("aria-label") ||
     labelledTextFor(firstRadio) ||
-    containerHeuristicLabel(firstRadio);
+    containerHeuristicLabel(firstRadio)
+  ).slice(0, MAX_FIELD_LABEL_LENGTH);
 
   // Reuse an id only when the whole group shares it: after a radio moves
   // between groups, reusing the old id would make two groups collide.

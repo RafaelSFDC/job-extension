@@ -109,6 +109,17 @@ export type AppStorageState = {
 
 export const DEFAULT_MODEL = "gemini-2.5-flash";
 
+/**
+ * Hard cap on scanned fields per frame and on the fields one analysis accepts.
+ * Keeps a hostile or huge page from flooding messages, prompts and API budget.
+ */
+export const MAX_SCAN_FIELDS = 250;
+
+/** Per-field caps applied before a field crosses the message boundary. */
+export const MAX_FIELD_LABEL_LENGTH = 200;
+export const MAX_FIELD_OPTIONS = 60;
+export const MAX_OPTION_TEXT_LENGTH = 100;
+
 export const SUPPORTED_MODEL_IDS = [
   "gemini-2.5-flash",
   "gemini-2.5-flash-lite",

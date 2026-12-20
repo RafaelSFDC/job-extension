@@ -2,6 +2,8 @@ import type { FillSuggestion, FieldDescriptor, StructuredProfile } from "./types
 
 export type ScanFieldsResponse = {
   fields: FieldDescriptor[];
+  /** True when the page had more fields than MAX_SCAN_FIELDS. */
+  truncated?: boolean;
   jobDescription: string;
   pageTitle: string;
   siteUrl: string;

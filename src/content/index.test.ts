@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { installChromeMock } from "../test/chrome-mock";
+import { dispatchRuntimeMessage, installChromeMock } from "../test/chrome-mock";
 
 // The content script captures chrome at import time.
-installChromeMock();
+const chromeMock = installChromeMock();
 const { setFieldValue } = await import("./index");
 
 function mount<T extends HTMLElement>(el: T, fieldId: string): T {
@@ -14,6 +14,7 @@ function mount<T extends HTMLElement>(el: T, fieldId: string): T {
 
 afterEach(() => {
   document.body.innerHTML = "";
+  vi.restoreAllMocks();
 });
 
 describe("setFieldValue", () => {
@@ -94,5 +95,22 @@ describe("setFieldValue", () => {
     expect(setFieldValue("radio-1", "yes")).toBe(true);
     expect(yes.checked).toBe(true);
     expect(no.checked).toBe(false);
+  });
+
+  it("caps a huge scan and reports truncation", async () => {
+    vi.spyOn(HTMLInputElement.prototype, "getClientRects").mockReturnValue([
+      {},
+    ] as unknown as DOMRectList);
+
+    for (let index = 0; index < 300; index += 1) {
+      document.body.appendChild(document.createElement("input"));
+    }
+
+    const response = (await dispatchRuntimeMessage(chromeMock.runtimeMessage, {
+      action: "SCAN_FOR_FIELDS",
+    })) as { fields: unknown[]; truncated: boolean };
+
+    expect(response.fields).toHaveLength(250);
+    expect(response.truncated).toBe(true);
   });
 });
