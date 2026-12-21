@@ -34,7 +34,7 @@ function normalizeStructuredProfile(value?: Partial<StructuredProfile>) {
   };
 }
 
-function normalizeHistory(value: unknown): SiteHistoryEntry[] {
+export function normalizeHistory(value: unknown): SiteHistoryEntry[] {
   if (!Array.isArray(value)) return [];
 
   return value
@@ -67,7 +67,7 @@ function normalizeLockedFields(value: unknown): StructuredProfileKey[] {
   );
 }
 
-function normalizeCandidateProfile(value?: Partial<CandidateProfile>): CandidateProfile {
+export function normalizeCandidateProfile(value?: Partial<CandidateProfile>): CandidateProfile {
   return {
     rawSources: {
       ...DEFAULT_APP_STATE.profile.rawSources,
@@ -83,7 +83,7 @@ function normalizeCandidateProfile(value?: Partial<CandidateProfile>): Candidate
   };
 }
 
-function normalizeSettings(value: unknown): ExtensionSettings {
+export function normalizeSettings(value: unknown): ExtensionSettings {
   const typed = value as Partial<ExtensionSettings> | undefined;
   const provider = AI_PROVIDERS.includes(typed?.provider as AiProvider)
     ? (typed?.provider as AiProvider)

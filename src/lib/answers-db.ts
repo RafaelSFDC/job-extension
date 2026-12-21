@@ -381,3 +381,27 @@ export async function clearAnswers(): Promise<boolean> {
     return false;
   }
 }
+
+export async function replaceAnswers(records: AnswerRecord[]): Promise<boolean> {
+  try {
+    const db = await openDatabase();
+
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(ANSWERS_STORE, "readwrite");
+      const store = transaction.objectStore(ANSWERS_STORE);
+
+      store.clear();
+      for (const record of records) store.put(record);
+
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () =>
+        reject(transaction.error ?? new Error("Storage transaction aborted"));
+      transaction.onabort = () =>
+        reject(transaction.error ?? new Error("Storage transaction aborted"));
+    });
+
+    return true;
+  } catch {
+    return false;
+  }
+}

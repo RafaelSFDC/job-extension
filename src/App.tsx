@@ -14,6 +14,7 @@ import {
 } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 
+import { DataBackup } from "@/components/data-backup";
 import { ModeToggle } from "@/components/mode-toggle";
 import { ProfileCompleteness } from "@/components/profile-completeness";
 import {
@@ -1006,6 +1007,7 @@ export default function App() {
                           </AlertDescription>
                         </Alert>
                       )}
+                      <DataBackup />
                       <Suspense fallback={<Spinner />}>
                         <StoredAnswers />
                       </Suspense>

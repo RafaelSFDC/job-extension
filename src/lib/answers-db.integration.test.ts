@@ -109,4 +109,30 @@ describe("answers-db memory", () => {
     expect(await db.clearAnswers()).toBe(true);
     expect(await db.listAnswers()).toEqual([]);
   });
+
+  it("replaces every stored answer", async () => {
+    const db = await loadDb();
+
+    await db.rememberAnswer(answer({ label: "Old", value: "Old" }), site);
+
+    const replaced = await db.replaceAnswers([
+      {
+        key: "global:first name",
+        scope: "global",
+        fieldKey: "first name",
+        label: "First name",
+        value: "New",
+        riskLevel: "low",
+        source: "observed",
+        updatedAt: 2,
+        lastUsedAt: 2,
+        usedOn: [],
+      },
+    ]);
+
+    expect(replaced).toBe(true);
+    const records = await db.listAnswers();
+    expect(records).toHaveLength(1);
+    expect(records[0].value).toBe("New");
+  });
 });
