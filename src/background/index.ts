@@ -1,6 +1,4 @@
-import { GoogleGenAI } from "@google/genai";
 import {
-  DEFAULT_MODEL,
   MAX_FIELD_LABEL_LENGTH,
   MAX_FIELD_OPTIONS,
   MAX_OPTION_TEXT_LENGTH,
@@ -26,6 +24,7 @@ import {
   type ScanFieldsResponse,
 } from "../lib/messaging";
 import { attachReviewSessionCleanup } from "../lib/review-session";
+import { createLlmProvider, type LlmProvider } from "../lib/llm";
 import { mergeFrameScans, parseFrameFieldId } from "../lib/frames";
 import { shouldWithholdFieldValue } from "../lib/risk";
 
@@ -129,7 +128,6 @@ type HighlightFieldRequest = {
   payload?: { tabId?: number; fieldId?: string };
 };
 
-const AI_REQUEST_TIMEOUT_MS = 60_000;
 const FRAME_MESSAGE_TIMEOUT_MS = 15_000;
 
 /**
@@ -550,9 +548,7 @@ async function buildAISuggestions(
   input: Omit<FillFormPayload, "fields" | "siteHistory">,
 ) {
   const { profile, settings, jobDescription, pageTitle, siteUrl, ats, mode } = input;
-
-  const ai = new GoogleGenAI({ apiKey: settings.apiKey });
-  const modelId = settings.model || DEFAULT_MODEL;
+  const provider = createLlmProvider(settings);
 
   const categories = new Map<SuggestionCategory, FieldDescriptor[]>();
   for (const field of fields) {
@@ -572,7 +568,7 @@ async function buildAISuggestions(
         mode,
       });
 
-      const rawItems = await requestCategoryItems(ai, modelId, prompt);
+      const rawItems = await requestCategoryItems(provider, prompt);
 
       return rawItems.flatMap((item) => {
         const fieldId = typeof item.fieldId === "string" ? item.fieldId : "";
@@ -614,43 +610,12 @@ async function buildAISuggestions(
   return suggestions;
 }
 
-/**
- * One Gemini call with a hard timeout that also aborts the request, so a
- * timed-out call does not keep running and burning quota in the background.
- */
-export async function generateContentWithTimeout(
-  ai: GoogleGenAI,
-  modelId: string,
-  prompt: string,
-) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS);
-
-  try {
-    return await ai.models.generateContent({
-      model: modelId,
-      contents: prompt,
-      config: {
-        temperature: 0.2,
-        responseMimeType: "application/json",
-        abortSignal: controller.signal,
-      },
-    });
-  } catch (error) {
-    if (controller.signal.aborted) throw new Error("Gemini request timed out.");
-    throw error;
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
-
 async function requestCategoryItems(
-  ai: GoogleGenAI,
-  modelId: string,
+  provider: LlmProvider,
   prompt: string,
 ): Promise<Array<Record<string, unknown>>> {
-  const response = await generateContentWithTimeout(ai, modelId, prompt);
-  return parseItemsFromText(response.text ?? "");
+  const text = await provider.generateText(prompt);
+  return parseItemsFromText(text);
 }
 
 export function parseItemsFromText(rawText: string): Array<Record<string, unknown>> {
@@ -1144,13 +1109,12 @@ async function handleGenerateProfile(
     return { success: false, error: "Resume is required to generate the profile." };
   }
   if (!settings.apiKey.trim()) {
-    return { success: false, error: "A Gemini API key is required." };
+    return { success: false, error: "An AI API key is required." };
   }
 
-  try {
-    const ai = new GoogleGenAI({ apiKey: settings.apiKey });
+  const provider = createLlmProvider(settings);
 
-    const prompt = `
+  const prompt = `
       You are an expert recruiting profile parser.
       Convert the candidate's raw sources into a structured job application profile.
 
@@ -1194,35 +1158,31 @@ async function handleGenerateProfile(
       ${settings.customPrompt ? `8. Additional user instructions:\n${settings.customPrompt}` : ""}
     `;
 
-    const response = await generateContentWithTimeout(
-      ai,
-      settings.model || DEFAULT_MODEL,
-      prompt,
-    );
-    const text = (response.text ?? "").trim();
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
+    try {
+      const text = (await provider.generateText(prompt)).trim();
+      const jsonMatch = text.match(/\{[\s\S]*\}/);
 
-    if (!jsonMatch) {
-      throw new Error("AI response did not contain a valid JSON object.");
+      if (!jsonMatch) {
+        throw new Error("AI response did not contain a valid JSON object.");
+      }
+
+      const parsedProfile = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+      const generatedProfile = PROFILE_KEYS.reduce<StructuredProfile>((acc, key) => {
+        const nextValue = parsedProfile[key];
+        acc[key] = typeof nextValue === "string" ? nextValue : String(nextValue ?? "");
+        return acc;
+      }, { ...profile.structuredProfile });
+
+      return {
+        success: true,
+        profile: generatedProfile,
+        generatedAt: new Date().toISOString(),
+      };
+    } catch (error) {
+      console.error("AI profile generation error:", error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : "Unknown AI error",
+      };
     }
-
-    const parsedProfile = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
-    const generatedProfile = PROFILE_KEYS.reduce<StructuredProfile>((acc, key) => {
-      const nextValue = parsedProfile[key];
-      acc[key] = typeof nextValue === "string" ? nextValue : String(nextValue ?? "");
-      return acc;
-    }, { ...profile.structuredProfile });
-
-    return {
-      success: true,
-      profile: generatedProfile,
-      generatedAt: new Date().toISOString(),
-    };
-  } catch (error) {
-    console.error("Gemini profile generation error:", error);
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : "Unknown Gemini error",
-    };
-  }
 }

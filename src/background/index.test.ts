@@ -5,8 +5,9 @@ import { dispatchRuntimeMessage, installChromeMock } from "../test/chrome-mock";
 
 // installChromeMock must run before the module under test captures chrome.
 const chromeMock = installChromeMock();
-const { buildCategoryPrompt, generateContentWithTimeout, parseItemsFromText, selectTargetFields } =
+const { buildCategoryPrompt, parseItemsFromText, selectTargetFields } =
   await import("./index");
+const { generateContentWithTimeout } = await import("../lib/llm/gemini");
 
 function makeField(overrides: Partial<FieldDescriptor> = {}): FieldDescriptor {
   return {
