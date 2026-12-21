@@ -98,7 +98,18 @@ export type ExtensionSettings = {
   apiKey: string;
   model: string;
   customPrompt: string;
+  provider?: AiProvider;
+  baseUrl?: string;
 };
+
+export const AI_PROVIDERS = ["gemini", "openai", "ollama"] as const;
+export type AiProvider = (typeof AI_PROVIDERS)[number];
+
+export const DEFAULT_AI_PROVIDER: AiProvider = "gemini";
+export const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
+export const DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434/v1";
+export const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
+export const DEFAULT_OLLAMA_MODEL = "llama3.2";
 
 export type AppStorageState = {
   version: 1;
@@ -172,6 +183,8 @@ export const DEFAULT_APP_STATE: AppStorageState = {
     apiKey: "",
     model: DEFAULT_MODEL,
     customPrompt: "",
+    provider: DEFAULT_AI_PROVIDER,
+    baseUrl: "",
   },
   profile: {
     rawSources: {

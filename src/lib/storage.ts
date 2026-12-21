@@ -1,9 +1,13 @@
 import {
+  AI_PROVIDERS,
+  DEFAULT_AI_PROVIDER,
   DEFAULT_APP_STATE,
   DEFAULT_MODEL,
   PROFILE_KEYS,
   type AppStorageState,
+  type AiProvider,
   type CandidateProfile,
+  type ExtensionSettings,
   type SiteHistoryEntry,
   type StructuredProfile,
   type StructuredProfileKey,
@@ -79,6 +83,21 @@ function normalizeCandidateProfile(value?: Partial<CandidateProfile>): Candidate
   };
 }
 
+function normalizeSettings(value: unknown): ExtensionSettings {
+  const typed = value as Partial<ExtensionSettings> | undefined;
+  const provider = AI_PROVIDERS.includes(typed?.provider as AiProvider)
+    ? (typed?.provider as AiProvider)
+    : DEFAULT_AI_PROVIDER;
+
+  return {
+    apiKey: typeof typed?.apiKey === "string" ? typed.apiKey : "",
+    model: typeof typed?.model === "string" ? typed.model : DEFAULT_MODEL,
+    customPrompt: typeof typed?.customPrompt === "string" ? typed.customPrompt : "",
+    provider,
+    baseUrl: typeof typed?.baseUrl === "string" ? typed.baseUrl : "",
+  };
+}
+
 function migrateLegacyState(result: Record<string, unknown>): AppStorageState {
   const base = cloneDefaultState();
   const appState = result[APP_STATE_KEY];
@@ -87,20 +106,7 @@ function migrateLegacyState(result: Record<string, unknown>): AppStorageState {
     const typedState = appState as Partial<AppStorageState>;
     return {
       version: 1,
-      settings: {
-        apiKey:
-          typeof typedState.settings?.apiKey === "string"
-            ? typedState.settings.apiKey
-            : "",
-        model:
-          typeof typedState.settings?.model === "string"
-            ? typedState.settings.model
-            : DEFAULT_MODEL,
-        customPrompt:
-          typeof typedState.settings?.customPrompt === "string"
-            ? typedState.settings.customPrompt
-            : "",
-      },
+      settings: normalizeSettings(typedState.settings),
       profile: normalizeCandidateProfile(typedState.profile),
       history: normalizeHistory(typedState.history),
     };
@@ -113,11 +119,7 @@ function migrateLegacyState(result: Record<string, unknown>): AppStorageState {
 
   return {
     ...base,
-    settings: {
-      apiKey: typeof result.apiKey === "string" ? result.apiKey : "",
-      model: typeof result.model === "string" ? result.model : DEFAULT_MODEL,
-      customPrompt: typeof result.customPrompt === "string" ? result.customPrompt : "",
-    },
+    settings: normalizeSettings(result),
     profile: {
       ...base.profile,
       rawSources: {
@@ -292,13 +294,11 @@ export async function saveStorageState(state: AppStorageState): Promise<void> {
 
   const normalizedState: AppStorageState = {
     version: 1,
-    settings: {
-      // With session storage the key never touches disk: it is cleared when
-      // the browser exits (and must be re-entered).
+    settings: normalizeSettings({
+      ...state.settings,
       apiKey: sessionWriteSucceeded ? "" : state.settings.apiKey,
       model: state.settings.model || DEFAULT_MODEL,
-      customPrompt: state.settings.customPrompt,
-    },
+    }),
     profile: normalizeCandidateProfile(state.profile),
     history: normalizeHistory(state.history),
   };

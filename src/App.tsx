@@ -74,7 +74,13 @@ import {
   profileSchema,
   type ProfileFormValues,
 } from "@/lib/profile-schema";
-import type { FillMode } from "@/lib/types";
+import {
+  DEFAULT_AI_PROVIDER,
+  DEFAULT_OLLAMA_BASE_URL,
+  DEFAULT_OPENAI_BASE_URL,
+  type FillMode,
+  type AiProvider,
+} from "@/lib/types";
 
 type TabValue = "fill" | "profile" | "settings";
 
@@ -109,6 +115,18 @@ const MODEL_ITEMS = MODELS.map((model) => ({
   value: model.value,
   label: `${model.label} · ${model.hint}`,
 }));
+
+const PROVIDER_ITEMS: Array<{ value: AiProvider; label: string }> = [
+  { value: "gemini", label: "Gemini" },
+  { value: "openai", label: "OpenAI-compatible" },
+  { value: "ollama", label: "Ollama (local)" },
+];
+
+function missingCredentialsMessage(provider: AiProvider) {
+  return provider === "ollama"
+    ? "Configure Ollama first."
+    : "Add your API key in Settings first.";
+}
 
 const SOURCE_GROUPS: ProfileFieldGroupConfig[] = [
   {
@@ -246,6 +264,8 @@ type WatchedProfileValues = {
   apiKey?: string;
   model?: string;
   customPrompt?: string;
+  provider?: AiProvider;
+  baseUrl?: string;
   preferManualOverrides?: boolean;
   rawSources?: Partial<ProfileFormValues["rawSources"]>;
   structuredProfile?: Partial<ProfileFormValues["structuredProfile"]>;
@@ -348,6 +368,10 @@ export default function App() {
   // Narrow subscriptions: only what the shell actually renders.
   const apiKey = useWatch({ control: form.control, name: "apiKey" });
   const model = useWatch({ control: form.control, name: "model" });
+  const provider = useWatch({ control: form.control, name: "provider" });
+  const selectedProvider = provider ?? DEFAULT_AI_PROVIDER;
+  const hasCredentials =
+    Boolean(apiKey?.trim()) || selectedProvider === "ollama";
   const preferManualOverrides = useWatch({
     control: form.control,
     name: "preferManualOverrides",
@@ -359,10 +383,22 @@ export default function App() {
 
   const handleGenerateProfile = () => {
     const currentValues = form.getValues();
+    const currentProvider = currentValues.provider ?? DEFAULT_AI_PROVIDER;
+    const hasCredentials =
+      Boolean(currentValues.apiKey?.trim()) || currentProvider === "ollama";
 
-    if (!currentValues.apiKey) {
+    if (!hasCredentials) {
       toast.add({
-        title: "Add your Gemini API key in Settings first.",
+        title: missingCredentialsMessage(currentProvider),
+        type: "error",
+      });
+      setActiveTab("settings");
+      return;
+    }
+
+    if (currentProvider !== "gemini" && !currentValues.baseUrl) {
+      toast.add({
+        title: "Set the API base URL in Settings first.",
         type: "error",
       });
       setActiveTab("settings");
@@ -387,7 +423,13 @@ export default function App() {
       type: "error",
     });
     setActiveTab(
-      errors.apiKey || errors.model || errors.customPrompt ? "settings" : "profile",
+      errors.apiKey ||
+        errors.model ||
+        errors.provider ||
+        errors.baseUrl ||
+        errors.customPrompt
+        ? "settings"
+        : "profile",
     );
   };
 
@@ -793,54 +835,154 @@ export default function App() {
                     <CardHeader>
                       <CardTitle>AI settings</CardTitle>
                       <CardDescription>
-                        Everything stays local except requests sent to the Gemini model you
+                        Everything stays local except requests sent to the AI provider you
                         configure.
                       </CardDescription>
                     </CardHeader>
 
                     <CardContent className="flex flex-col gap-4">
                       <Field>
-                        <FieldLabel htmlFor="gemini-api-key">
-                          Gemini API key
-                        </FieldLabel>
-                        <Input
-                          id="gemini-api-key"
-                          type="password"
-                          autoComplete="off"
-                          placeholder="Enter your API key"
-                          className="font-mono"
-                          {...form.register("apiKey")}
-                        />
-                        <FieldDescription>
-                          Stored locally (profile in chrome.storage.local, API key in session storage when available) and only sent to Google AI.
-                        </FieldDescription>
-                      </Field>
-
-                      <Field>
-                        <FieldLabel htmlFor="ai-model">AI model</FieldLabel>
+                        <FieldLabel htmlFor="ai-provider">AI provider</FieldLabel>
                         <Select
-                          items={MODEL_ITEMS}
-                          value={model}
+                          items={PROVIDER_ITEMS}
+                          value={selectedProvider}
                           onValueChange={(value) => {
-                            if (typeof value === "string") {
-                              form.setValue("model", value, { shouldDirty: true });
+                            if (
+                              value !== "gemini" &&
+                              value !== "openai" &&
+                              value !== "ollama"
+                            ) {
+                              return;
                             }
+                            form.setValue("provider", value, { shouldDirty: true });
+                            form.setValue(
+                              "baseUrl",
+                              value === "openai"
+                                ? DEFAULT_OPENAI_BASE_URL
+                                : value === "ollama"
+                                  ? DEFAULT_OLLAMA_BASE_URL
+                                  : "",
+                              { shouldDirty: true },
+                            );
                           }}
                         >
-                          <SelectTrigger id="ai-model" className="w-full">
+                          <SelectTrigger id="ai-provider" className="w-full">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
                             <SelectGroup>
-                              {MODEL_ITEMS.map((model) => (
-                                <SelectItem key={model.value} value={model.value}>
-                                  {model.label}
+                              {PROVIDER_ITEMS.map((item) => (
+                                <SelectItem key={item.value} value={item.value}>
+                                  {item.label}
                                 </SelectItem>
                               ))}
                             </SelectGroup>
                           </SelectContent>
                         </Select>
+                        <FieldDescription>
+                          Choose the service that generates suggestions and profiles.
+                        </FieldDescription>
                       </Field>
+
+                      {selectedProvider !== "ollama" && (
+                        <Field>
+                          <FieldLabel htmlFor="ai-api-key">
+                            {selectedProvider === "openai"
+                              ? "OpenAI API key"
+                              : "Gemini API key"}
+                          </FieldLabel>
+                          <Input
+                            id="ai-api-key"
+                            type="password"
+                            autoComplete="off"
+                            placeholder="Enter your API key"
+                            className="font-mono"
+                            {...form.register("apiKey")}
+                          />
+                          <FieldDescription>
+                            {selectedProvider === "openai"
+                              ? "Stored locally and only sent to the OpenAI-compatible endpoint you configure."
+                              : "Stored locally (profile in chrome.storage.local, API key in session storage when available) and only sent to Google AI."}
+                          </FieldDescription>
+                        </Field>
+                      )}
+
+                      {selectedProvider === "ollama" && (
+                        <Alert>
+                          <AlertTitle>Ollama runs locally</AlertTitle>
+                          <AlertDescription>
+                            No API key is needed. Make sure Ollama is running and the
+                            model is installed.
+                          </AlertDescription>
+                        </Alert>
+                      )}
+
+                      <Field>
+                        <FieldLabel htmlFor="ai-model">AI model</FieldLabel>
+                        {selectedProvider === "gemini" ? (
+                          <Select
+                            items={MODEL_ITEMS}
+                            value={model}
+                            onValueChange={(value) => {
+                              if (typeof value === "string") {
+                                form.setValue("model", value, {
+                                  shouldDirty: true,
+                                });
+                              }
+                            }}
+                          >
+                            <SelectTrigger id="ai-model" className="w-full">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectGroup>
+                                {MODEL_ITEMS.map((model) => (
+                                  <SelectItem key={model.value} value={model.value}>
+                                    {model.label}
+                                  </SelectItem>
+                                ))}
+                              </SelectGroup>
+                            </SelectContent>
+                          </Select>
+                        ) : (
+                          <Input
+                            id="ai-model"
+                            placeholder={
+                              selectedProvider === "ollama"
+                                ? "e.g. llama3.2"
+                                : "e.g. gpt-4o-mini"
+                            }
+                            {...form.register("model")}
+                          />
+                        )}
+                        <FieldDescription>
+                          {selectedProvider === "gemini"
+                            ? "Recommended: Gemini 2.5 Flash."
+                            : selectedProvider === "ollama"
+                              ? "Use a model already installed in Ollama."
+                              : "Use a model supported by your OpenAI-compatible endpoint."}
+                        </FieldDescription>
+                      </Field>
+
+                      {selectedProvider !== "gemini" && (
+                        <Field>
+                          <FieldLabel htmlFor="ai-base-url">API base URL</FieldLabel>
+                          <Input
+                            id="ai-base-url"
+                            placeholder={
+                              selectedProvider === "ollama"
+                                ? "http://localhost:11434/v1"
+                                : "https://api.openai.com/v1"
+                            }
+                            {...form.register("baseUrl")}
+                          />
+                          <FieldDescription>
+                            {selectedProvider === "ollama"
+                              ? "OpenAI-compatible endpoint for your local Ollama server."
+                              : "OpenAI-compatible chat completions endpoint."}
+                          </FieldDescription>
+                        </Field>
+                      )}
 
                       <Field>
                         <FieldLabel htmlFor="custom-prompt">
@@ -855,12 +997,12 @@ export default function App() {
                         />
                       </Field>
 
-                      {!apiKey && (
+                      {!hasCredentials && (
                         <Alert>
                           <AlertTitle>Deterministic rules only</AlertTitle>
                           <AlertDescription>
-                            Without an API key the extension still fills fields using your
-                            profile and local rules.
+                            Without an API key the extension still fills fields using
+                            your profile and local rules.
                           </AlertDescription>
                         </Alert>
                       )}

@@ -4,13 +4,16 @@ import {
   buildCandidateProfile,
   mapStateToFormValues,
   profileSchema,
+  type ProfileFormValues,
 } from "./profile-schema";
-import { DEFAULT_APP_STATE, DEFAULT_MODEL } from "./types";
+import { DEFAULT_APP_STATE, DEFAULT_OLLAMA_BASE_URL } from "./types";
 
-const baseValues = {
+const baseValues: ProfileFormValues = {
   apiKey: "",
   model: "gemini-2.5-flash",
   customPrompt: "",
+  provider: "gemini",
+  baseUrl: "",
   preferManualOverrides: true,
   rawSources: {
     resume: "",
@@ -61,13 +64,25 @@ describe("profileSchema", () => {
     expect(() => profileSchema.parse(values)).toThrow();
   });
 
-  it("falls back to the default model for an unknown value", () => {
-    expect(profileSchema.parse({ ...baseValues, model: "" }).model).toBe(
-      DEFAULT_MODEL,
-    );
-    expect(
-      profileSchema.parse({ ...baseValues, model: "not-a-model" }).model,
-    ).toBe(DEFAULT_MODEL);
+  it("requires a model", () => {
+    expect(() => profileSchema.parse({ ...baseValues, model: "" })).toThrow();
+  });
+
+  it("rejects unsupported Gemini models", () => {
+    expect(() =>
+      profileSchema.parse({ ...baseValues, model: "not-a-model" }),
+    ).toThrow();
+  });
+
+  it("accepts custom models for non-Gemini providers", () => {
+    const values = profileSchema.parse({
+      ...baseValues,
+      provider: "openai",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4o",
+    });
+
+    expect(values.model).toBe("gpt-4o");
   });
 
   it("rejects a malformed URL", () => {
@@ -91,6 +106,21 @@ describe("mapStateToFormValues", () => {
     expect(values.model).toBe("gemini-2.5-pro");
     expect(values.customPrompt).toBe("be concise");
     expect(values.preferManualOverrides).toBe(true);
+  });
+
+  it("defaults the Ollama base URL", () => {
+    const values = mapStateToFormValues({
+      ...DEFAULT_APP_STATE,
+      settings: {
+        ...DEFAULT_APP_STATE.settings,
+        apiKey: "",
+        model: "llama3.2",
+        provider: "ollama",
+      },
+    });
+
+    expect(values.provider).toBe("ollama");
+    expect(values.baseUrl).toBe(DEFAULT_OLLAMA_BASE_URL);
   });
 });
 

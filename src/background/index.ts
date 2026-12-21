@@ -11,6 +11,7 @@ import {
   type SiteHistoryEntry,
   type StructuredProfile,
   type StructuredProfileKey,
+  type AiProvider,
 } from "../lib/types";
 import {
   getGlobalAnswer,
@@ -49,6 +50,8 @@ type FillFormPayload = {
     apiKey: string;
     model: string;
     customPrompt: string;
+    provider?: AiProvider;
+    baseUrl?: string;
   };
   siteHistory?: SiteHistoryEntry;
   mode: FillMode;
@@ -91,6 +94,8 @@ type GenerateProfilePayload = {
     apiKey: string;
     model: string;
     customPrompt: string;
+    provider?: AiProvider;
+    baseUrl?: string;
   };
 };
 
@@ -410,7 +415,7 @@ async function handleFillForm(payload?: FillFormPayload): Promise<FillFormRespon
     const aiSuggestions =
       mode === "memory" ||
       unresolvedFields.length === 0 ||
-      !settings.apiKey.trim()
+      !(Boolean(settings.apiKey.trim()) || settings.provider === "ollama")
         ? []
         : await buildAISuggestions(unresolvedFields, {
             jobDescription,
@@ -1108,8 +1113,10 @@ async function handleGenerateProfile(
   if (!profile.rawSources.resume.trim()) {
     return { success: false, error: "Resume is required to generate the profile." };
   }
-  if (!settings.apiKey.trim()) {
-    return { success: false, error: "An AI API key is required." };
+  const hasCredentials =
+    settings.provider === "ollama" || Boolean(settings.apiKey.trim());
+  if (!hasCredentials) {
+    return { success: false, error: "An API key is required for this provider." };
   }
 
   const provider = createLlmProvider(settings);

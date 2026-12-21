@@ -30,10 +30,12 @@ import {
 } from "@/lib/review-session";
 import type { ReviewSuggestion, ReviewSummary } from "@/lib/review-types";
 import {
+  DEFAULT_AI_PROVIDER,
   DEFAULT_MODEL,
   MAX_SCAN_FIELDS,
   PROFILE_KEYS,
   type AppStorageState,
+  type AiProvider,
   type FillMode,
   type SiteHistoryEntry,
   type StructuredProfile,
@@ -45,6 +47,18 @@ export type { ReviewSuggestion, ReviewSummary } from "@/lib/review-types";
 
 function toErrorMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
+}
+
+function missingCredentialsCopy(provider: AiProvider) {
+  return provider === "ollama"
+    ? {
+        title: "Ollama is not configured.",
+        description: "Set the Ollama base URL and model in Settings.",
+      }
+    : {
+        title: "No API key set.",
+        description: "Add a key in Settings to use AI suggestions.",
+      };
 }
 
 function pageIdentity(url?: string) {
@@ -269,6 +283,8 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
               apiKey: values.apiKey || "",
               model: values.model || DEFAULT_MODEL,
               customPrompt: values.customPrompt || "",
+              provider: values.provider ?? DEFAULT_AI_PROVIDER,
+              baseUrl: values.baseUrl || "",
             }
           : current.settings,
         profile: writeProfile
@@ -327,13 +343,14 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
   const runAnalysis = useCallback(
     async (mode: FillMode) => {
       const currentValues = form.getValues() as unknown as ProfileFormValues;
-      const hasApiKey = Boolean(currentValues.apiKey?.trim());
+      const provider = currentValues.provider ?? DEFAULT_AI_PROVIDER;
+      const hasCredentials =
+        Boolean(currentValues.apiKey?.trim()) || provider === "ollama";
       const usesAi = mode !== "memory";
 
-      if (usesAi && !hasApiKey) {
+      if (usesAi && !hasCredentials) {
         toast.add({
-          title: "No Gemini API key set.",
-          description: "Add a key in Settings to use AI suggestions.",
+          ...missingCredentialsCopy(provider),
           type: "info",
         });
       } else if (usesAi && !currentValues.rawSources.resume.trim()) {
@@ -398,6 +415,8 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
               apiKey: currentValues.apiKey || "",
               model: currentValues.model || DEFAULT_MODEL,
               customPrompt: currentValues.customPrompt || "",
+              provider: currentValues.provider ?? DEFAULT_AI_PROVIDER,
+              baseUrl: currentValues.baseUrl || "",
             },
             siteHistory,
             mode,
@@ -653,9 +672,16 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
 
   const generateProfile = useCallback(async () => {
     const currentValues = form.getValues() as unknown as ProfileFormValues;
+    const provider = currentValues.provider ?? DEFAULT_AI_PROVIDER;
+    const hasCredentials =
+      Boolean(currentValues.apiKey?.trim()) || provider === "ollama";
+    const missingCredentialsMessage =
+      provider === "ollama"
+        ? "Configure the Ollama base URL and model in Settings first."
+        : "Add your API key in Settings first.";
 
-    if (!currentValues.apiKey) {
-      throw new Error("Add your Gemini API key in Settings first.");
+    if (!hasCredentials) {
+      throw new Error(missingCredentialsMessage);
     }
 
     if (!currentValues.rawSources.resume.trim()) {
@@ -677,6 +703,8 @@ export function useAutofillFlow<TFieldValues extends FieldValues>(
             apiKey: currentValues.apiKey || "",
             model: currentValues.model || DEFAULT_MODEL,
             customPrompt: currentValues.customPrompt || "",
+            provider: currentValues.provider ?? DEFAULT_AI_PROVIDER,
+            baseUrl: currentValues.baseUrl || "",
           },
         },
       });
